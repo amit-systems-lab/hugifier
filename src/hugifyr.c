@@ -463,7 +463,7 @@ static int update_elf_offsets(ElfInfo *elf_info, struct elf_section *sec, size_t
     }
 
     if (elf_info->ehdr.e_phoff > old_end_offset) {
-        elf_info->ehdr.e_shoff = round_up(elf_info->ehdr.e_phoff + delta, align);
+        elf_info->ehdr.e_phoff = round_up(elf_info->ehdr.e_phoff + delta, align);
     }
 
     target_shdr->sh_size = new_size;
