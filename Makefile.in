@@ -10,33 +10,76 @@ BIN_DIR = bin
 # Ensure bin directory exists
 $(shell mkdir -p $(BIN_DIR))
 
+# Library paths header
+LIBPATHS_HEADER = $(SRC_DIR)/libpaths.h
+
 # makehugelib target
 MAKEHUGELIB_SRC = $(SRC_DIR)/hugifyr.c
 MAKEHUGELIB_TARGET = $(BIN_DIR)/hugifyr
 MAKEHUGELIB_CFLAGS = $(CFLAGS) @LIBDWARF_CFLAGS@
 MAKEHUGELIB_LDFLAGS = $(LDFLAGS)
 
-# tcollapse target
-TCOLLAPSE_SRC = $(SRC_DIR)/tcollapse.c
-TCOLLAPSE_TARGET = $(BIN_DIR)/tcollapse.so
-TCOLLAPSE_CFLAGS = $(CFLAGS) -fPIC
-TCOLLAPSE_LDFLAGS = -shared
+# Common object file
+COMMON_SRC = $(SRC_DIR)/common.c
+COMMON_OBJ = $(BIN_DIR)/common.o
+
+# tpromote target (LD_AUDIT)
+TPROMOTE_SRC = $(SRC_DIR)/tpromote.c
+TPROMOTE_TARGET = $(BIN_DIR)/tpromote.so
+TPROMOTE_CFLAGS = $(CFLAGS) -fPIC
+TPROMOTE_LDFLAGS = -shared -Wl,-z,noexecstack -nostdlib -nodefaultlibs
+
+# tdispatch target (dispatcher)
+TDISPATCH_SRC = $(SRC_DIR)/tdispatch.c
+TDISPATCH_TARGET = $(BIN_DIR)/tdispatch
+TDISPATCH_CFLAGS = $(CFLAGS) -fPIC
+TDISPATCH_LDFLAGS = -Wl,-z,noexecstack -nostdlib -nodefaultlibs -fno-stack-protector
+TDISPATCH_DEPS = $(LIBPATHS_HEADER)
 
 # List of targets
-TARGETS = $(MAKEHUGELIB_TARGET) $(TCOLLAPSE_TARGET)
+TARGETS = $(MAKEHUGELIB_TARGET) $(TPROMOTE_TARGET) $(TDISPATCH_TARGET)
 
 # Default rule
 all: $(TARGETS)
+
+# Rule for common object file
+$(COMMON_OBJ): $(COMMON_SRC)
+	$(CC) $(CFLAGS) -fPIC -fno-stack-protector -c $< -o $@
 
 # Rules for building targets
 $(MAKEHUGELIB_TARGET): $(MAKEHUGELIB_SRC)
 	$(CC) $(MAKEHUGELIB_CFLAGS) $< -o $@ $(MAKEHUGELIB_LDFLAGS)
 
-$(TCOLLAPSE_TARGET): $(TCOLLAPSE_SRC)
-	$(CC) $(TCOLLAPSE_CFLAGS) -o $@ $< $(TCOLLAPSE_LDFLAGS)
+$(TPROMOTE_TARGET): $(TPROMOTE_SRC) $(COMMON_OBJ)
+	$(CC) $(TPROMOTE_CFLAGS) -o $@ $^ $(TPROMOTE_LDFLAGS)
+
+$(LIBPATHS_HEADER):
+	./scripts/generate_libpaths.sh $(LIBPATHS_HEADER)
+
+$(TDISPATCH_TARGET): $(TDISPATCH_SRC) $(COMMON_OBJ) $(TDISPATCH_DEPS)
+	$(CC) $(TDISPATCH_CFLAGS) -o $@ $(TDISPATCH_SRC) $(COMMON_OBJ) $(TDISPATCH_LDFLAGS)
 
 # Clean rule
 clean:
-	rm -f $(TARGETS)
+	rm -f $(TARGETS) $(COMMON_OBJ) $(LIBPATHS_HEADER)
 
-.PHONY: all clean
+# Test rules
+test: all test-basic test-alignment
+
+test-basic: all
+	@echo "Running basic tests..."
+	cd tests && python3 test.py
+
+test-alignment: all
+	@echo "Running tdispatch alignment test..."
+	tests/test_tdispatch_alignment.sh
+
+# Setup test environment (optional)
+test-setup:
+	@echo "Setting up test environment..."
+	tests/setup_test_env.sh || true
+
+# Run all tests with setup
+test-full: test-setup test
+
+.PHONY: all clean test test-basic test-alignment test-setup test-full

@@ -71,14 +71,15 @@ EXECUTABLE=$1
 shift
 ARGS="$@"
 
-# Set LD_PRELOAD_PATH and LD_LIBRARY_PATH_DIR
+# Set LD_AUDIT and LD_LIBRARY_PATH_DIR
 CURRENT_DIR=$(pwd)
-LD_PRELOAD_PATH="./bin/tcollapse.so"
+LD_AUDIT_PATH="./bin/tpromote.so"
 LD_LIBRARY_PATH_DIR="$CURRENT_DIR/output"
 
 # Check if required files exist
-if [ ! -f "$LD_PRELOAD_PATH" ]; then
-    echo "ERROR: tcollapse.so not found in current directory!"
+if [ ! -f "$LD_AUDIT_PATH" ]; then
+    echo "ERROR: tpromote.so not found in ./bin/ directory!"
+    echo "Please run 'make' first to build tpromote.so"
     exit 1
 fi
 
@@ -87,7 +88,16 @@ if [ ! -d "$LD_LIBRARY_PATH_DIR" ]; then
     mkdir -p "$LD_LIBRARY_PATH_DIR"
 fi
 
-# Run the executable with LD_PRELOAD and LD_LIBRARY_PATH
-echo "Running with huge page support..."
-echo "Command: LD_PRELOAD=$LD_PRELOAD_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR $EXECUTABLE $ARGS"
-LD_PRELOAD=$LD_PRELOAD_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR "$EXECUTABLE" $ARGS
+# Check if we should use tdispatch for better coverage
+TDISPATCH_PATH="./bin/tdispatch"
+if [ -f "$TDISPATCH_PATH" ] && [ -x "$TDISPATCH_PATH" ]; then
+    # Run with tdispatch which will analyze dependencies and ensure all get huge pages
+    echo "Running with tdispatch and huge page support..."
+    echo "Command: HUGIFYR_VERBOSE=1 LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR $TDISPATCH_PATH $EXECUTABLE $ARGS"
+    HUGIFYR_VERBOSE=1 LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR "$TDISPATCH_PATH" "$EXECUTABLE" $ARGS
+else
+    # Fallback to direct execution
+    echo "Running with huge page support..."
+    echo "Command: LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR $EXECUTABLE $ARGS"
+    LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR "$EXECUTABLE" $ARGS
+fi
