@@ -41,7 +41,7 @@ static uintptr_t get_code_base_address() {
         // Parse the line
         if (sscanf(line, "%lx-%lx %4s", &start, &end, perms) == 3) {
             // Look for executable segment (r-xp)
-            if (perms[2] == 'x' && strstr(line, exe_path)) {
+            if (perms[2] == 'x' && exe_path && strstr(line, exe_path)) {
                 fclose(maps);
                 return start;
             }

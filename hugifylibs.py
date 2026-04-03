@@ -143,6 +143,8 @@ def is_pic_elf(file_path):
     try:
         with open(file_path, 'rb') as f:
             hdr = f.read(18)
+        assert len(hdr) >= 18 and hdr[:4] == b'\x7fELF', f"Not a valid ELF: {file_path}"
+        assert hdr[5] == 1, f"Big-endian ELF not supported: {file_path}"  # EI_DATA == ELFDATA2LSB
         # e_type is a 2-byte value at offset 16; ET_DYN == 3
         return struct.unpack_from('<H', hdr, 16)[0] == 3
     except Exception:

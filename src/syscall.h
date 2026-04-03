@@ -176,13 +176,11 @@ static __always_inline void kstrcpy(char *dst, const char *src) {
 }
 
 static __always_inline void kstrncpy(char *dst, const char *src, size_t n) {
-    while (n && *src) {
+    if (!n) return;
+    while (--n && *src) {
         *dst++ = *src++;
-        n--;
     }
-    if (n > 0) {
-        *dst = '\0'; // Null-terminate if we stopped early
-    }
+    *dst = '\0';
 }
 
 static __always_inline void kstrcat(char *dst, const char *src) {

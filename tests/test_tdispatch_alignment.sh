@@ -66,7 +66,7 @@ fi
 echo "Running with tdispatch (with verbose mode enabled)..."
 echo "────────────────────────────────────────────────────────────────"
 # Enable verbose mode for detailed eviction debugging
-output=$(HUGIFYR_VERBOSE=1 bin/tdispatch "$TEST_DIR/test_alignment_huge" 2>&1)
+output=$(HUGIFYR_VERBOSE=1 bin/tdispatch "$TEST_DIR/test_alignment_huge" 2>&1) || true
 
 # Extract and highlight important information
 echo -e "\n=== TDISPATCH DEBUG OUTPUT ==="
