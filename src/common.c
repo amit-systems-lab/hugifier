@@ -473,12 +473,21 @@ char *map_file_aligned_with_retry(int fd, size_t size, pid_t pid) {
         return NULL;
     }
     
+    // Unmap the unused prefix and suffix of the anonymous reservation
+    size_t prefix_size = (uintptr_t)aligned_map - (uintptr_t)initial_map;
+    if (prefix_size > 0)
+        kmunmap(initial_map, prefix_size);
+    size_t suffix_start = (uintptr_t)aligned_map + size;
+    size_t suffix_size = ((uintptr_t)initial_map + alloc_size) - suffix_start;
+    if (suffix_size > 0)
+        kmunmap((void *)suffix_start, suffix_size);
+
     // Use common retry logic
     if (!do_mapping_retry(fd, aligned_map, size, 0, pid, PROT_READ)) {
-        kmunmap(initial_map, alloc_size);
+        kmunmap(aligned_map, size);
         return NULL;
     }
-    
+
     return aligned_map;
 }
 
@@ -542,7 +551,7 @@ void fault_in_address(void *addr) {
 
 // Fault in pages for THP (Transparent Huge Pages)
 // On ARM64: Uses 64KB strides at edges and 2MB strides in the middle
-// On other architectures: Uses 2MB strides throughout
+// TODO: ARM64 should use 64KB strides at unaligned edges for ContPTE support (needs testing)
 void fault_in_thp(void *addr, size_t length) {
     uintptr_t start = (uintptr_t)addr;
     uintptr_t end = start + length;

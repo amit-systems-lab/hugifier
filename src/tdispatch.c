@@ -132,7 +132,7 @@ static int find_library(const char *name, char *fullpath, char **envp) {
     if (ld_preload) {
         // LD_PRELOAD can contain multiple libraries separated by spaces or colons
         char preload_copy[1024];
-        kstrcpy(preload_copy, ld_preload);
+        kstrncpy(preload_copy, ld_preload, sizeof(preload_copy));
         
         char *token = preload_copy;
         char *end;

@@ -69,7 +69,6 @@ check_thp_settings
 # Get the executable and its arguments
 EXECUTABLE=$1
 shift
-ARGS="$@"
 
 # Set LD_AUDIT and LD_LIBRARY_PATH_DIR
 CURRENT_DIR=$(pwd)
@@ -93,11 +92,11 @@ TDISPATCH_PATH="./bin/tdispatch"
 if [ -f "$TDISPATCH_PATH" ] && [ -x "$TDISPATCH_PATH" ]; then
     # Run with tdispatch which will analyze dependencies and ensure all get huge pages
     echo "Running with tdispatch and huge page support..."
-    echo "Command: HUGIFYR_VERBOSE=1 LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR $TDISPATCH_PATH $EXECUTABLE $ARGS"
-    HUGIFYR_VERBOSE=1 LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR "$TDISPATCH_PATH" "$EXECUTABLE" $ARGS
+    echo "Command: HUGIFYR_VERBOSE=1 LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR $TDISPATCH_PATH $EXECUTABLE $@"
+    HUGIFYR_VERBOSE=1 LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR "$TDISPATCH_PATH" "$EXECUTABLE" "$@"
 else
     # Fallback to direct execution
     echo "Running with huge page support..."
-    echo "Command: LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR $EXECUTABLE $ARGS"
-    LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR "$EXECUTABLE" $ARGS
+    echo "Command: LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR $EXECUTABLE $@"
+    LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR "$EXECUTABLE" "$@"
 fi

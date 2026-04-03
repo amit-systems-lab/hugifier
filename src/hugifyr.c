@@ -531,7 +531,7 @@ static int update_elf_offsets(ElfInfo *elf_info, struct elf_section *sec, size_t
     }
 
     if (elf_info->ehdr.e_phoff > old_end_offset) {
-        elf_info->ehdr.e_shoff = round_up(elf_info->ehdr.e_phoff + delta, align);
+        elf_info->ehdr.e_phoff = round_up(elf_info->ehdr.e_phoff + delta, align);
     }
 
     target_shdr->sh_size = new_size;
@@ -822,9 +822,6 @@ static size_t update_exprloc(AdjInfo *adj_info, void **p, uint8_t address_size, 
 
             // Operations with two ULEB128 operands
             case DW_OP_bregx:
-                printf("op: %d\n", op);
-                printf("prev: %d\n", last_op);
-                fflush(stdout);
                 buf_uleb128_decode(p, expr_end);
                 buf_sleb128_decode(p, expr_end);
                 break;

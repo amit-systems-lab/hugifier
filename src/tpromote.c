@@ -29,28 +29,31 @@ static bool is_verbose(void) {
         return false;
     }
     
-    char buffer[4096];
+    // Read entire /proc/self/environ (typically small) to avoid
+    // missing entries that span read boundaries
+    char buffer[8192];
+    int total = 0;
     int bytes_read;
     bool found = false;
     const char *search_key = "HUGIFYR_VERBOSE=";
     int key_len = kstrlen(search_key);
-    
-    while ((bytes_read = kread(fd, buffer, sizeof(buffer) - 1)) > 0) {
-        buffer[bytes_read] = '\0';
-        
-        // Search for the environment variable
-        char *p = buffer;
-        while (p < buffer + bytes_read) {
-            if (kstrncmp(p, search_key, key_len) == 0) {
-                char value = p[key_len];
-                found = (value == '1' || value == 't' || value == 'T' || 
-                        value == 'y' || value == 'Y');
-                goto done;
-            }
-            // Move to next environment variable (separated by null)
-            while (p < buffer + bytes_read && *p != '\0') p++;
-            p++; // Skip null terminator
+
+    while (total < (int)sizeof(buffer) - 1 &&
+           (bytes_read = kread(fd, buffer + total, sizeof(buffer) - 1 - total)) > 0) {
+        total += bytes_read;
+    }
+
+    char *p = buffer;
+    while (p < buffer + total) {
+        if (kstrncmp(p, search_key, key_len) == 0) {
+            char value = p[key_len];
+            found = (value == '1' || value == 't' || value == 'T' ||
+                    value == 'y' || value == 'Y');
+            goto done;
         }
+        // Move to next environment variable (separated by null)
+        while (p < buffer + total && *p != '\0') p++;
+        p++; // Skip null terminator
     }
     
 done:
