@@ -16,17 +16,34 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y gcc gdb binutils build-essential libelf-dev libdwarf-dev libzstd-dev elfutils
+        sudo apt-get install -y gcc gdb binutils build-essential libelf-dev libdwarf-dev libzstd-dev elfutils xfsprogs vmtouch
 
-    - name: Build hugify
+    - name: Configure and build
       run: |
-        mkdir -p bin
-        gcc -o bin/hugifyr -I/usr/include/libdwarf src/hugifyr.c -lelf -ldwarf -lz -lzstd
+        ./configure
+        make
+
+    - name: Setup test environment
+      run: |
+        # Try to set up XFS for better huge page testing
+        tests/setup_test_env.sh || true
 
     - name: Run tests 
       run: |
         cd tests
         python3 test.py
+    
+    - name: Run tdispatch alignment test
+      run: |
+        tests/test_tdispatch_alignment.sh
+        
+    - name: Cleanup test environment
+      if: always()
+      run: |
+        # Clean up XFS if it was set up
+        if mountpoint -q /tmp/xfs_test_mount; then
+          sudo tests/setup_xfs_test.sh teardown || true
+        fi
 
     - name: Upload test artifacts
       if: always()
@@ -38,3 +55,5 @@ jobs:
           tests/test1_huge.exe
           tests/libtest1.so
           tests/libtest1_huge.so
+          tests/test_alignment
+          tests/test_alignment_huge
