@@ -16,25 +16,45 @@ def check_segment_alignment(filename):
     ALIGN_SIZE = 0x200000  # 2MB
     output = run_command(['readelf', '-Wl', filename])
     
-    # Parse readelf output looking for LOAD segments
+    # Parse readelf output looking for LOAD segments with execute permission
     lines = output.splitlines()
-    for i in range(len(lines)):
-        if 'LOAD' in lines[i]:
-            # Get the flags from next line
-            if i + 1 < len(lines) and 'R E' in lines[i + 1]:
-                # Found executable segment, parse values
-                load_match = re.search(r'LOAD\s+(\w+)\s+(\w+)', lines[i])
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if 'LOAD' in line:
+            # Check if this line has flags (ARM64 format) or next line has flags (x86_64 format)
+            has_exec = False
+            flags_line = line
+            
+            # Check current line for flags
+            if ' R E ' in line or ' RWE ' in line:
+                has_exec = True
+                flags_line = line
+            # Check next line for flags (x86_64 format)
+            elif i + 1 < len(lines) and (' R E ' in lines[i + 1] or ' RWE ' in lines[i + 1]):
+                has_exec = True
+                flags_line = lines[i + 1]
+                
+            if has_exec:
+                # Parse LOAD segment values
+                load_match = re.search(r'LOAD\s+0x([0-9a-f]+)\s+0x([0-9a-f]+)', line)
                 if not load_match:
                     raise RuntimeError(f"Failed to parse LOAD segment in {filename}")
                 
                 offset = int(load_match.group(1), 16)
                 vaddr = int(load_match.group(2), 16)
-                align_match = re.search(r'0x([0-9a-f]+)$', lines[i])
+                
+                # Parse alignment - could be on same line or flags line
+                align_match = re.search(r'0x([0-9a-f]+)\s*$', flags_line)
                 if not align_match:
-                    print(lines[i])
+                    align_match = re.search(r'0x([0-9a-f]+)\s*$', line)
+                    
+                if not align_match:
+                    print(f"Line: {line}")
+                    print(f"Flags line: {flags_line}")
                     raise RuntimeError(f"Failed to parse alignment in {filename}")
-                n_groups = len(align_match.groups())
-                align = int(align_match.group(n_groups-1), 16)
+                    
+                align = int(align_match.group(1), 16)
 
                 if align != ALIGN_SIZE:
                     raise RuntimeError(f"Alignment not 2MB in {filename}. Found: {align:#x}")
@@ -44,10 +64,14 @@ def check_segment_alignment(filename):
                     raise RuntimeError(f"Virtual address not 2MB aligned in {filename}. Found: {vaddr:#x}")
                 print(f"Segment alignment OK in {filename}")
                 return True
+        i += 1
     
     raise RuntimeError(f"No executable segment found in {filename}")
 
-def main():
+def test_basic():
+    """Test basic functionality"""
+    print("\n=== Testing basic functionality ===")
+    
     # Compile test program
     print("Compiling test program...")
     run_command(['gcc', '-g', '-fPIC', '-shared', 'test1.c', '-o', 'libtest1.so'])
@@ -87,7 +111,104 @@ def main():
     if 'Breakpoint 1 at' not in gdb_output:
         raise RuntimeError("Debug info verification failed")
 
-    print("All tests passed!")
+    print("Basic tests passed!")
+
+def test_tls():
+    """Test thread-local storage functionality"""
+    print("\n=== Testing Thread-Local Storage (TLS) ===")
+    
+    # Compile TLS test program
+    print("Compiling TLS test program...")
+    run_command(['gcc', '-g', '-pthread', '-pie', 'test_tls.c', '-o', 'test_tls.exe'])
+    
+    # Run original program
+    print("Running original TLS program...")
+    original_output = run_command(['./test_tls.exe'])
+    print("Original TLS output captured")
+    
+    # Run hugifyr on TLS executable
+    print("Running hugifyr on TLS executable...")
+    run_command(['../bin/hugifyr', 'test_tls.exe', 'test_tls_huge.exe'])
+    
+    # Make file executable
+    os.chmod('test_tls_huge.exe', 0o755)
+    
+    # Run modified TLS program
+    print("Running modified TLS program...")
+    modified_output = run_command(['./test_tls_huge.exe'])
+    print("Modified TLS output captured")
+    
+    # Compare outputs - they should be functionally equivalent
+    # Note: Thread scheduling might cause output order differences
+    # so we check for key TLS functionality markers
+    if "TLS test completed successfully!" not in modified_output:
+        raise RuntimeError("TLS test failed - completion message not found")
+    
+    # Check that thread-specific values are present
+    if "Thread 1:" not in modified_output or "Thread 2:" not in modified_output:
+        raise RuntimeError("TLS test failed - thread outputs missing")
+    
+    # Check segment alignment for TLS executable
+    check_segment_alignment('test_tls_huge.exe')
+    
+    print("TLS tests passed!")
+
+def test_tls_relocations():
+    """Test TLS relocations are preserved correctly"""
+    print("\n=== Testing TLS Relocations ===")
+    
+    # Compile TLS library
+    print("Compiling TLS library...")
+    run_command(['gcc', '-g', '-fPIC', '-shared', 'test_tls_relocs_lib.c', '-o', 'libtls_relocs.so'])
+    
+    # Compile main program with TLS relocations
+    print("Compiling main program with TLS relocations...")
+    run_command(['gcc', '-g', '-pthread', 'test_tls_relocs_main.c', '-L.', '-ltls_relocs', '-Wl,-rpath,.', '-o', 'test_tls_relocs.exe'])
+    
+    # Check for TLS relocations
+    print("Checking TLS relocations...")
+    reloc_output = run_command(['readelf', '-r', 'test_tls_relocs.exe'])
+    tls_reloc_count = reloc_output.count('R_AARCH64_TLS')
+    if tls_reloc_count == 0:
+        # Try x86_64
+        tls_reloc_count = reloc_output.count('R_X86_64_TLS')
+    
+    if tls_reloc_count > 0:
+        print(f"Found {tls_reloc_count} TLS relocations")
+    else:
+        print("Warning: No TLS relocations found (platform may not generate them)")
+    
+    # Run hugifyr
+    print("Running hugifyr on TLS binaries...")
+    run_command(['../bin/hugifyr', 'libtls_relocs.so', 'libtls_relocs_huge.so'])
+    run_command(['../bin/hugifyr', 'test_tls_relocs.exe', 'test_tls_relocs_huge.exe'])
+    
+    # Make executable
+    os.chmod('test_tls_relocs_huge.exe', 0o755)
+    
+    # Run and verify output
+    print("Running TLS relocation test...")
+    original_output = run_command(['./test_tls_relocs.exe'])
+    modified_output = run_command(['./test_tls_relocs_huge.exe'])
+    
+    # Check for successful completion
+    if "Main thread final values:" not in modified_output:
+        raise RuntimeError("TLS relocation test failed - output incomplete")
+    
+    print("TLS relocation tests passed!")
+
+def main():
+    # Run basic tests
+    test_basic()
+    
+    # Run TLS tests
+    test_tls()
+    
+    # Run TLS relocation tests if the test files exist
+    if os.path.exists('test_tls_relocs_lib.c') and os.path.exists('test_tls_relocs_main.c'):
+        test_tls_relocations()
+    
+    print("\nAll tests passed!")
     return 0
 
 if __name__ == '__main__':
