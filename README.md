@@ -92,6 +92,22 @@ For detailed usage of `hugifylibs.py`, run:
 python3 hugifylibs.py --help
 ```
 
+### Using simple_align.py (Alternative Tool)
+
+The `simple_align.py` script is a lightweight alternative to `hugifyr` that provides basic alignment functionality. Unlike `hugifyr`, this tool:
+
+- Only modifies the alignment of ELF segments
+- Does not add padding to achieve huge page alignment
+- Is less capable but simpler and may be sufficient for basic use cases
+
+This can be useful when you need minimal modifications to ELF files or when padding is undesirable.
+
+```bash
+python3 src/simple_align.py <input-elf> <output-elf>
+```
+
+**Note**: For full huge page optimization with proper padding and comprehensive ELF adjustments, use `hugifyr` instead.
+
 ### Utilizing Huge Pages
 
 To actually benefit from the huge page alignment, you need to use the provided bash script or manually set up the environment. Here's how to use the bash script:
@@ -121,6 +137,36 @@ To benefit from huge pages, your file system must support folios. The following 
 - ZoneFS
 
 If you're using one of these file systems, you're more likely to see performance improvements from huge page alignment.
+
+### mTHP (Multi-size THP) Support
+
+The hugifyr tools support an experimental mode for multi-size Transparent HugePages (mTHP), particularly useful for ARM64 systems with ContPTE (Contiguous PTE) support. This mode can be enabled via the `HUGIFYR_MTHP` environment variable:
+
+```bash
+# Enable mTHP mode
+export HUGIFYR_MTHP=1
+
+# Run with tpromote (LD_AUDIT)
+HUGIFYR_MTHP=1 LD_AUDIT=/path/to/tpromote.so your_application
+
+# Run with tdispatch
+HUGIFYR_MTHP=1 /path/to/tdispatch your_application
+```
+
+When `HUGIFYR_MTHP` is set:
+- Files are prefaulted even if they're too small for traditional 2MB huge pages
+- Pages are faulted in at 64KB intervals (optimal for ARM64 ContPTE)
+- Cache status is checked using `cachestat` syscall to avoid unnecessary work:
+  - Fully cached files are skipped
+  - Partially cached files are evicted before prefaulting
+- `MADV_HUGEPAGE` is not applied, allowing the kernel to use smaller page sizes (like 64KB on ARM64)
+- This is beneficial for systems that support intermediate page sizes between 4KB and 2MB
+- On ARM64, this enables the use of ContPTE entries for 64KB mappings
+
+This mode is particularly useful when:
+- Your application has many small executables or libraries
+- You're on ARM64 with kernel support for ContPTE
+- You want to benefit from larger-than-4KB pages without requiring full 2MB alignment
 
 ### Transparent HugePages Configuration
 

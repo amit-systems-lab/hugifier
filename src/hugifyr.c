@@ -8,6 +8,7 @@
 #include <string.h>
 #include <libelf.h>
 #include <gelf.h>
+#include <elf.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -27,6 +28,8 @@
 #define SMALL_PAGE_LIMIT (4)
 #define TEMP_SHDR_OFFSET_DELTA (8 * 1024 * 1024)
 
+#define BUF_SIZE (4096)
+
 static bool debug = false;
 
 #define pr_debug(fmt, ...) do { if (debug) fprintf(stdout, fmt, ##__VA_ARGS__); } while (0)
@@ -35,8 +38,19 @@ static bool debug = false;
 
 #define NT_STAPSDT 3
 
+#define INT3_OPCODE 0xCC
+#define ARM64_BRK0_OPCODE 0xD4200000  // BRK #0 instruction (little-endian)
+
 #define FLAG_DEBUG_UPDATE           (1 << 0)
 #define FLAG_FILE_PADDING           (1 << 1)
+
+#define ERR_SUCCESS          0       // Operation successful
+#define ERR_FATAL           -1       // Fatal error, cannot continue
+#define ERR_FALLBACK        -2       // Error that should trigger fallback path
+#define ERR_NO_EXEC_SEG     -3       // No executable segment found
+#define ERR_SEGMENT_OVERLAP -4       // Segment overlap detected
+#define ERR_MULT_EXEC_SEG   -5       // Multiple executable segments found
+#define ERR_NOT_PIC         -6       // Not position-independent code
 
 struct section_type_name_tuple {
     Elf64_Word type;
@@ -83,9 +97,7 @@ const char *debug_section_names[] = {
 struct elf_section {
     Elf_Scn *scn;
     GElf_Shdr shdr;
-    //void *raw_data;     // merged
-    //size_t raw_size;
-    void *data;         // uncompressed
+    void *data;
     size_t size;
     Elf_Data **_data;
     size_t _data_count;
@@ -121,14 +133,87 @@ typedef struct {
     GElf_Addr old_exec_vaddr;
     GElf_Addr vaddr_delta;
     GElf_Off old_exec_offset;
-    GElf_Off segment_offset_delta;
-    GElf_Off section_offset_delta;
+    GElf_Off segment_offset_delta; // offset delta for the executable segment
+    GElf_Off section_offset_delta; // offset delta for the executable section and next sections
     bool adjust_offsets;
     bool sections_adjusted;
     bool adjust_debug;
 } AdjInfo;
 
+typedef struct {
+    uint64_t offset;
+    uint8_t address_size;
+    uint64_t unit_size;
+} UnitInfo;
+
+typedef struct {
+    Dwarf_Debug dbg;
+    Dwarf_Die die;
+} DwarfDieWrapper;
+
+typedef struct {
+    Dwarf_Debug dbg;
+    Dwarf_Error error;
+} DwarfErrorWrapper;
+
+typedef struct {
+    Dwarf_Debug dbg;
+    Dwarf_Attribute *attrs;
+} DwarfAttrListWrapper;
+
 #define array_size(arr) (sizeof(arr) / sizeof(arr[0]))
+
+static void cleanup_dwarf_attr_list(DwarfAttrListWrapper *wrapper)
+{
+    if (wrapper && wrapper->attrs) {
+        dwarf_dealloc(wrapper->dbg, wrapper->attrs, DW_DLA_LIST);
+        wrapper->attrs = NULL;
+    }
+}
+
+static void cleanup_dwarf_error(DwarfErrorWrapper *wrapper) {
+    if (wrapper && wrapper->error && wrapper->dbg) {
+        dwarf_dealloc(wrapper->dbg, wrapper->error, DW_DLA_ERROR);
+        wrapper->error = NULL;
+    }
+}
+
+static void cleanup_dwarf_die(DwarfDieWrapper *ptr) {
+    if (ptr && ptr->die) {
+        dwarf_dealloc(ptr->dbg, ptr->die, DW_DLA_DIE);
+        ptr->die = NULL;
+    }
+}
+
+static void cleanup_free(void **ptr) {
+    if (ptr && *ptr) {
+        free(*ptr);
+        *ptr = NULL;
+    }
+}
+
+static void cleanup_free_buf(char **ptr) {
+    cleanup_free((void **)ptr);
+}
+
+static void cleanup_free_unitinfo(UnitInfo **ptr) {
+    cleanup_free((void **)ptr);
+}
+
+static void cleanup_free_p_uint64(uint64_t **ptr) {
+    cleanup_free((void **)ptr);
+}
+
+static void cleanup_free_uchar(unsigned char **ptr) {
+    cleanup_free((void **)ptr);
+}
+
+static void cleanup_close(int *fd) {
+    if (*fd != -1) {
+        close(*fd);
+        *fd = -1;
+    }
+}
 
 static int get_section_data_uncached(struct elf_section *sec);
 
@@ -190,7 +275,7 @@ void add_offset(offset_entry **offsets, Dwarf_Off new_offset) {
     }
 }
 
-void free_offsets(offset_entry *offsets) {
+static void free_offsets(offset_entry *offsets) {
     offset_entry *current_entry, *tmp;
 
     HASH_ITER(hh, offsets, current_entry, tmp) {
@@ -348,61 +433,44 @@ static int buf_update_addr(AdjInfo *adj_info, void **p, uint8_t size,
 }
 
 static int binary_copy(const char *src_filename, const char *dst_filename) {
-    int r = -1;
-    int src_fd = -1;
-    int dst_fd = -1;
-    char *buf = NULL;
-
-    src_fd = open(src_filename, O_RDONLY);
+    int __attribute__((cleanup(cleanup_close))) src_fd = open(src_filename, O_RDONLY);
     if (src_fd == -1) {
         perror("open");
-        goto out;
+        return -1;
     }
 
     struct stat src_stat;
     if (fstat(src_fd, &src_stat) == -1) {
         perror("fstat");
-        goto out;
+        return -1;
     }
 
-    dst_fd = open(dst_filename, O_WRONLY | O_CREAT | O_TRUNC, src_stat.st_mode & 0777);
+    int __attribute__((cleanup(cleanup_close))) dst_fd = open(dst_filename, O_WRONLY | O_CREAT | O_TRUNC, src_stat.st_mode & 0777);
     if (dst_fd == -1) {
         perror("open");
-        goto out;
+        return -1;
     }
 
-    buf = malloc(4096);
+    __attribute__((cleanup(cleanup_free_buf))) char *buf = malloc(BUF_SIZE);
     if (!buf) {
         perror("malloc");
-        goto out;
+        return -1;
     }
 
     ssize_t nread;
-    while ((nread = read(src_fd, buf, 4096)) > 0) {
+    while ((nread = read(src_fd, buf, BUF_SIZE)) > 0) {
         if (write(dst_fd, buf, nread) != nread) {
             perror("write");
-            goto out;
+            return -1;
         }
     }
 
     if (nread == -1) {
         perror("read");
-        goto out;
+        return -1;
     }
 
-    r = 0;
-
-out:
-    if (buf) {
-        free(buf);
-    }
-    if (src_fd != -1) {
-        close(src_fd);
-    }
-    if (dst_fd != -1) {
-        close(dst_fd);
-    }
-    return r;
+    return 0;
 }
 
 static struct elf_section *find_section_by_name(ElfInfo *elf_info, const char *search_name) {
@@ -470,25 +538,27 @@ static int update_elf_offsets(ElfInfo *elf_info, struct elf_section *sec, size_t
     return 0;
 }
 
-static int64_t sleb128_decode(const unsigned char **buf) {
+static int64_t buf_sleb128_decode(void **p, void *end) {
     int64_t result = 0;
     uint8_t shift = 0;
     size_t bytes_read = 0;
-    uint8_t byte;
+    int64_t byte;
 
     do {
-        byte = **buf;
-        (*buf)++;
+        assert(*p < end && "Buffer overflow");
+        byte = buf_uread(p, 1, end);
         bytes_read++;
+
         result |= ((int64_t)(byte & 0x7f)) << shift;
         shift += 7;
     } while (byte & 0x80);
 
+    // Sign extend if necessary
     if ((shift < 64) && (byte & 0x40)) {
         result |= -(1LL << shift);
     }
 
-    assert(shift < 64);  // Ensure we don't have an overflow
+    //assert(shift < 64);  // Ensure we don't have an overflow
     assert(bytes_read <= 10);  // SLEB128 values should not be longer than 10 bytes
 
     return result;
@@ -684,36 +754,184 @@ static struct elf_section *get_debug_section(ElfInfo *elf_info, uint8_t scn_id) 
     return *c;
 }
 
+static size_t update_exprloc(AdjInfo *adj_info, void **p, uint8_t address_size, uint8_t offset_size, void *end) {
+    size_t n_updated = 0;
+    uint64_t expr_len = buf_uleb128_decode(p, end);
+    void *expr_end = *p + expr_len;
+
+    volatile uint8_t last_op = 0xff;
+    uint8_t ii = 0;
+
+    while (*p < expr_end) {
+        volatile uint8_t op = buf_uread(p, 1, expr_end);
+        ii++;
+        
+        switch (op) {
+            // Operations with an address operand
+            case DW_OP_addr:
+                n_updated += buf_update_addr(adj_info, p, address_size, expr_end, "DW_OP_addr");
+                break;
+
+            // Operations with a 1-byte operand
+            case DW_OP_const1u:
+            case DW_OP_const1s:
+            case DW_OP_pick:
+            case DW_OP_deref_size:
+            case DW_OP_xderef_size:
+                buf_consume(p, 1, expr_end);
+                break;
+
+            // Operations with a 2-byte operand
+            case DW_OP_const2u:
+            case DW_OP_const2s:
+            case DW_OP_skip:
+            case DW_OP_bra:
+            case DW_OP_call2:
+                buf_consume(p, 2, expr_end);
+                break;
+
+            // Operations with a 4-byte operand
+            case DW_OP_const4u:
+            case DW_OP_const4s:
+            case DW_OP_call4:
+                buf_consume(p, 4, expr_end);
+                break;
+
+            // Operations with a 8-byte operand
+            case DW_OP_const8u:
+            case DW_OP_const8s:
+                buf_consume(p, 8, expr_end);
+                break;
+
+            // Operations with ULEB128 operand
+            case DW_OP_constu:
+            case DW_OP_plus_uconst:
+            case DW_OP_regx:
+            case DW_OP_piece:
+            case DW_OP_bit_piece:
+            case DW_OP_convert:
+                buf_uleb128_decode(p, expr_end);
+                break;
+
+            // Operations with SLEB128 operand
+            case DW_OP_consts:
+            case DW_OP_breg0 ... DW_OP_breg31 :
+            case DW_OP_fbreg:
+                buf_sleb128_decode(p, expr_end);
+                break;
+
+            // Operations with two ULEB128 operands
+            case DW_OP_bregx:
+                buf_uleb128_decode(p, expr_end);
+                buf_sleb128_decode(p, expr_end);
+                break;
+            case DW_OP_implicit_pointer:
+                buf_consume(p, offset_size, expr_end);  // DIE reference
+                buf_sleb128_decode(p, expr_end);        // byte offset
+                break;
+
+            // Operations with no operands
+            case DW_OP_deref:
+            case DW_OP_dup:
+            case DW_OP_drop:
+            case DW_OP_over:
+            case DW_OP_swap:
+            case DW_OP_rot:
+            case DW_OP_xderef:
+            case DW_OP_abs:
+            case DW_OP_and:
+            case DW_OP_div:
+            case DW_OP_minus:
+            case DW_OP_mod:
+            case DW_OP_mul:
+            case DW_OP_neg:
+            case DW_OP_not:
+            case DW_OP_or:
+            case DW_OP_plus:
+            case DW_OP_shl:
+            case DW_OP_shr:
+            case DW_OP_shra:
+            case DW_OP_xor:
+            case DW_OP_eq:
+            case DW_OP_ge:
+            case DW_OP_gt:
+            case DW_OP_le:
+            case DW_OP_lt:
+            case DW_OP_ne:
+            case DW_OP_nop:
+            case DW_OP_push_object_address:
+            case DW_OP_form_tls_address:
+            case DW_OP_call_frame_cfa:
+            case DW_OP_stack_value:
+            case DW_OP_lit0 ... DW_OP_lit31:
+            case DW_OP_reg0 ... DW_OP_reg31:
+                break;
+            case DW_OP_deref_type:
+                buf_uread(p, 1, expr_end);      // 1-byte size
+                buf_uleb128_decode(p, expr_end); // DIE offset
+                break;
+            case DW_OP_regval_type:
+                buf_uleb128_decode(p, expr_end);  // register number
+                buf_uleb128_decode(p, expr_end);  // offset of type DIE
+                break;
+            // Operations with a block of DWARF expressions
+            case DW_OP_implicit_value:
+                buf_consume_block_uleb128(p, expr_end);
+                break;
+            case DW_OP_entry_value:
+                // Recursively process the nested DWARF expression
+                n_updated += update_exprloc(adj_info, p, address_size, offset_size, expr_end);
+                break;
+            case DW_OP_GNU_variable_value:
+		buf_consume(p, offset_size, expr_end);  // DIE offset
+		break;
+            case DW_OP_const_type:
+                buf_uleb128_decode(p, expr_end);  // type DIE offset
+                buf_consume_block_fixed(p, 1, expr_end);  // 1-byte size
+                break;
+            default:
+                pr_error("LAST Unknown DW_OP: 0x%x ii=%d\n", last_op, ii);
+                pr_error("Unknown DW_OP: 0x%x\n", op);
+                assert(0 && "Unhandled DW_OP");
+                // Continue processing rather than failing
+                goto out;
+        }
+        last_op = op;
+    }
+    assert(*p == expr_end);
+out:
+    return n_updated;
+}
+
 static ssize_t update_attribute_offsets(ElfInfo *elf_info, AdjInfo *adj_info,
                                         Dwarf_Die cu_die, Dwarf_Die die,
                                         Dwarf_Half address_size, Dwarf_Half offset_size) {
     size_t n_updated = 0;
     Dwarf_Debug dbg = elf_info->dbg; 
-    Dwarf_Error error = NULL;
+    __attribute__((cleanup(cleanup_dwarf_attr_list))) DwarfAttrListWrapper attrs = {.dbg = dbg};
+    __attribute__((cleanup(cleanup_dwarf_error))) DwarfErrorWrapper error = {.dbg = dbg};
     Dwarf_Off die_offset;
     Dwarf_Signed attr_count;
-    Dwarf_Attribute *attrs = NULL;
-    int r = -1;
 
-    switch (dwarf_attrlist(die, &attrs, &attr_count, &error)) {
+    switch (dwarf_attrlist(die, &attrs.attrs, &attr_count, &error.error)) {
         case DW_DLV_ERROR:
-            pr_error("Error getting attribute list: %s\n", dwarf_errmsg(error));
-            goto out;
+            pr_error("Error getting attribute list: %s\n", dwarf_errmsg(error.error));
+            return -1;
         case DW_DLV_NO_ENTRY:
             // No attributes to update
             return 0;
     }
 
-    if (dwarf_dieoffset(die, &die_offset, &error) != DW_DLV_OK) {
-        pr_error("Error getting DIE offset: %s\n", dwarf_errmsg(error));
-        goto out;
+    if (dwarf_dieoffset(die, &die_offset, &error.error) != DW_DLV_OK) {
+        pr_error("Error getting DIE offset: %s\n", dwarf_errmsg(error.error));
+        return -1;
     }
 
     // Get .debug_info section data
     struct elf_section *sec = get_debug_section(elf_info, DW_SECT_INFO);
     if (sec == NULL) {
         pr_debug("No .debug_info section\n");
-        goto out;
+        return -1;
     }
 
     void *end = sec->data + sec->size;
@@ -724,14 +942,14 @@ static ssize_t update_attribute_offsets(ElfInfo *elf_info, AdjInfo *adj_info,
     for (int i = 0; i < attr_count; i++) {
         // Get attribute tag
         Dwarf_Half attr_tag;
-        if (dwarf_whatattr(attrs[i], &attr_tag, &error) != DW_DLV_OK) {
-            pr_error("Error getting attribute tag: %s\n", dwarf_errmsg(error));
-            goto out;
+        if (dwarf_whatattr(attrs.attrs[i], &attr_tag, &error.error) != DW_DLV_OK) {
+            pr_error("Error getting attribute tag: %s\n", dwarf_errmsg(error.error));
+            return -1;
         }
         Dwarf_Half attr_form;
-        if (dwarf_whatform(attrs[i], &attr_form, &error) != DW_DLV_OK) {
-            pr_error("Error getting attribute form: %s\n", dwarf_errmsg(error));
-            goto out;
+        if (dwarf_whatform(attrs.attrs[i], &attr_form, &error.error) != DW_DLV_OK) {
+            pr_error("Error getting attribute form: %s\n", dwarf_errmsg(error.error));
+            return -1;
         }
         
         Dwarf_Off addrx = 0;
@@ -741,9 +959,9 @@ static ssize_t update_attribute_offsets(ElfInfo *elf_info, AdjInfo *adj_info,
             {
                 // Sanity check to see we parsed correctly.
                 Dwarf_Addr dwarf_addr;
-                if (dwarf_formaddr(attrs[i], &dwarf_addr, &error) != DW_DLV_OK) {
-                    pr_error("Error getting address: %s\n", dwarf_errmsg(error));
-                    goto out;
+                if (dwarf_formaddr(attrs.attrs[i], &dwarf_addr, &error.error) != DW_DLV_OK) {
+                    pr_error("Error getting address: %s\n", dwarf_errmsg(error.error));
+                    return -1;
                 }
                 uint64_t elf_addr = __buf_uread(&attr_pos, address_size, end, false);
                 assert(elf_addr == dwarf_addr);
@@ -755,9 +973,9 @@ static ssize_t update_attribute_offsets(ElfInfo *elf_info, AdjInfo *adj_info,
             {
                 // Sanity check to see we parsed correctly.
                 Dwarf_Off dwarf_offset;
-                if (dwarf_global_formref(attrs[i], &dwarf_offset, &error) != DW_DLV_OK) {
-                    pr_error("Error getting section offset: %s\n", dwarf_errmsg(error));
-                    goto out;
+                if (dwarf_global_formref(attrs.attrs[i], &dwarf_offset, &error.error) != DW_DLV_OK) {
+                    pr_error("Error getting section offset: %s\n", dwarf_errmsg(error.error));
+                    return -1;
                 }
                 uint64_t elf_offset = __buf_uread(&attr_pos, offset_size, end, false);
                 assert(elf_offset == dwarf_offset);
@@ -789,26 +1007,26 @@ static ssize_t update_attribute_offsets(ElfInfo *elf_info, AdjInfo *adj_info,
                 Dwarf_Unsigned index, offset, global_offset;
                 Dwarf_Off cu_die_offset;
                 
-                if (dwarf_formudata(attrs[i], &index, &error) != DW_DLV_OK) {
-                    pr_error("Error getting loclistx index: %s\n", dwarf_errmsg(error));
-                    goto out;
+                if (dwarf_formudata(attrs.attrs[i], &index, &error.error) != DW_DLV_OK) {
+                    pr_error("Error getting loclistx index: %s\n", dwarf_errmsg(error.error));
+                    return -1;
                 }
 
-                if (dwarf_dieoffset(cu_die, &cu_die_offset, &error) != DW_DLV_OK) {
-                    pr_error("Error getting CU DIE offset %s\n", dwarf_errmsg(error));
-                    goto out;
+                if (dwarf_dieoffset(cu_die, &cu_die_offset, &error.error) != DW_DLV_OK) {
+                    pr_error("Error getting CU DIE offset %s\n", dwarf_errmsg(error.error));
+                    return -1;
                 }
 
                 if (dwarf_get_loclist_offset_index_value(dbg, cu_die_offset,
-                    index, &offset, &global_offset, &error) != DW_DLV_OK) {
+                    index, &offset, &global_offset, &error.error) != DW_DLV_OK) {
                     pr_error("Error getting loclistx index: dwarf_get_loclist_offset_index_value: %s\n",
-                             dwarf_errmsg(error));
-                    goto out;
+                             dwarf_errmsg(error.error));
+                    return -1;
                 }
             }
             break;
             case DW_FORM_exprloc:
-                // TODO?
+                n_updated += update_exprloc(adj_info, &attr_pos, address_size, offset_size, end);
                 break;
             case DW_FORM_block:
             case DW_FORM_block1:
@@ -825,58 +1043,56 @@ static ssize_t update_attribute_offsets(ElfInfo *elf_info, AdjInfo *adj_info,
         skip_form_content(attr_form, &current_pos, address_size, elf_info->dwarf_offset_size, end);
     }
 
-    r = 0;
-out:
-    if (attrs) {
-        dwarf_dealloc(dbg, attrs, DW_DLA_LIST);
-    }
-    return r < 0 ? r : (ssize_t)n_updated;
+    return (ssize_t)n_updated;
 }
 
 static ssize_t process_die_and_children(ElfInfo *elf_info, AdjInfo *adj_info,
                                         Dwarf_Die cu_die, Dwarf_Die die,
                                         Dwarf_Half address_size, Dwarf_Half offset_size) {
     size_t n_updated = 0;
-    Dwarf_Die child = NULL;
-    Dwarf_Error error = NULL;
-
-    int r = -1;
 
     ssize_t n_updated_offsets = update_attribute_offsets(elf_info, adj_info, cu_die, die,
                                                          address_size, offset_size);
     if (n_updated_offsets < 0) {
-        goto out;
+        return -1;
     }
 
     n_updated += n_updated_offsets;
 
+    __attribute__((cleanup(cleanup_dwarf_die))) DwarfDieWrapper child_die = {.dbg = elf_info->dbg};
+    __attribute__((cleanup(cleanup_dwarf_error))) DwarfErrorWrapper error = { .dbg = elf_info->dbg };
+
     // Process children
-    switch (dwarf_child(die, &child, &error)) {
+    switch (dwarf_child(die, &child_die.die, &error.error)) {
     case DW_DLV_ERROR:
-        pr_error("Error getting child DIE: %s\n", dwarf_errmsg(error));
-        goto out;
+        pr_error("Error getting child DIE: %s\n", dwarf_errmsg(error.error));
+        return -1;
     case DW_DLV_NO_ENTRY:
-        r = 0;
-        goto out;
+        return 0;
     }
 
     int res;
     do {
-        ssize_t n_updated_child = process_die_and_children(elf_info, adj_info, cu_die, child,
+        ssize_t n_updated_child = process_die_and_children(elf_info, adj_info, cu_die, child_die.die,
                                                             address_size, offset_size);
         if (n_updated_child < 0)
-            goto out;
+            return -1;
         n_updated += n_updated_child;
-    } while ((res = dwarf_siblingof(elf_info->dbg, child, &child, &error)) == DW_DLV_OK);
+
+        Dwarf_Die next_child_die;
+        res = dwarf_siblingof(elf_info->dbg, child_die.die, &next_child_die, &error.error);
+        if (res == DW_DLV_OK) {
+            cleanup_dwarf_die(&child_die);
+            child_die.die = next_child_die;
+        }
+    } while (res == DW_DLV_OK);
 
     if (res == DW_DLV_ERROR) {
-        pr_error("Error getting sibling DIE: %s\n", dwarf_errmsg(error));
-        goto out;
+        pr_error("Error getting sibling DIE: %s\n", dwarf_errmsg(error.error));
+        return -1;
     }
 
-    r = 0;
-out:
-    return r < 0 ? r : (ssize_t)n_updated;
+    return (ssize_t)n_updated;
 }
 
 // Function to add 'val' to the value at the given 'addr' in the ELF file for PROGBITS sections
@@ -936,17 +1152,29 @@ static int adjust_addr_in_payload(ElfInfo *info, AdjInfo *adj_info, GElf_Addr ol
     return -1;
 }
 
-static void free_elf_info(ElfInfo *elf_info) {
-    Dwarf_Error err;
-    if (dwarf_finish(elf_info->dbg, &err)) {
-        pr_error("Failed to finish DWARF: %s\n", dwarf_errmsg(err));
+static void cleanup_free_elf_info(ElfInfo **p_elf_info) {
+    if (!p_elf_info || !*p_elf_info) {
+        return;
     }
+
+    ElfInfo *elf_info = *p_elf_info;
+
+    __attribute__((cleanup(cleanup_dwarf_error))) DwarfErrorWrapper error = {.dbg = elf_info->dbg};
+
+    if (dwarf_finish(elf_info->dbg, &error.error)) {
+        pr_error("Failed to finish DWARF: %s\n", dwarf_errmsg(error.error));
+    }
+
+    elf_end(elf_info->elf);
+    if (elf_info->fd != -1) {
+        close(elf_info->fd);
+    }
+
+    free_offsets(elf_info->loclist_offsets); 
     free(elf_info->first_section_per_segment);
+    free(elf_info->sections_ordered_by_offset);
     free(elf_info->phdrs);
     free(elf_info->sections);
-    elf_info->first_section_per_segment = NULL;
-    elf_info->phdrs = NULL;
-    elf_info->sections = NULL;
 }
 
 static int find_hugifiable_segment(ElfInfo *info) {
@@ -1036,32 +1264,29 @@ static void mark_first_sections_for_segments(ElfInfo *info) {
 }
 
 static int parse_elf(ElfInfo *elf_info) {
-    int r = -1;
-    free_elf_info(elf_info);
-
     Elf *elf = elf_info->elf;
     
     if (gelf_getehdr(elf, &elf_info->ehdr) == NULL) {
         pr_error("gelf_getehdr failed: %s\n", elf_errmsg(-1));
-        goto out;
+        return ERR_FATAL;
     }
 
     if (elf_getphdrnum(elf, &elf_info->phnum) != 0) {
         pr_error("elf_getphdrnum failed: %s\n", elf_errmsg(-1));
-        goto out;
+        return ERR_FATAL;
     }
 
     elf_info->phdrs = malloc(elf_info->phnum * sizeof(GElf_Phdr));
     for (size_t i = 0; i < elf_info->phnum; i++) {
         if (gelf_getphdr(elf, i, &elf_info->phdrs[i]) == NULL) {
             pr_error("gelf_getphdr %ld failed: %s\n", i, elf_errmsg(-1));
-            goto out;
+            return ERR_FATAL;
         }
     }
 
     if (elf_getshdrnum(elf, &elf_info->shnum) != 0) {
         pr_error("elf_getshdrnum failed: %s\n", elf_errmsg(-1));
-        goto out;
+        return ERR_FATAL;
     }
 
     elf_info->sections = calloc(elf_info->shnum, sizeof(*elf_info->sections));
@@ -1070,17 +1295,17 @@ static int parse_elf(ElfInfo *elf_info) {
         sec->scn = elf_getscn(elf, i);
         if (sec->scn == NULL) {
             pr_error("parse_elf: elf_getscn: %s\n", elf_errmsg(-1));
-            goto out;
+            return ERR_FATAL;
         }
 
         if (gelf_getshdr(sec->scn, &sec->shdr) == NULL) {
             pr_error("gelf_getshdr: %s\n", elf_errmsg(-1));
-            goto out;
+            return ERR_FATAL;
         }
 
         if (get_section_data_uncached(sec) < 0) {
             pr_error("Failed to get section data\n");
-            goto out;
+            return ERR_FATAL;
         }
         
         get_section_data(sec);
@@ -1093,10 +1318,15 @@ static int parse_elf(ElfInfo *elf_info) {
         }
     }
 
+    // Try to find hugifiable segment - if it fails, we'll use the fallback path
     ssize_t hugifiable_segment = find_hugifiable_segment(elf_info);
-    if (hugifiable_segment == -1) {
-        pr_error("%s : No hugifiable segment found\n", elf_info->filename);
-        goto out;
+    if (hugifiable_segment < 0) {
+        if (hugifiable_segment == ERR_NO_EXEC_SEG) {
+            pr_info("%s : No executable segment found, will try fallback\n", elf_info->filename);
+        } else {
+            pr_info("%s : Non-relocatable sections found, will try fallback\n", elf_info->filename);
+        }
+        // Don't fail here - we'll handle it in process_elf
     }
 
     // Find the first loadable segment
@@ -1111,37 +1341,33 @@ static int parse_elf(ElfInfo *elf_info) {
     // Find the first executable segment
     elf_info->exec_index = -1;
     for (size_t i = 0; i < elf_info->phnum; i++) {
-        if (elf_info->phdrs[i].p_flags & PF_X) {
+        if (elf_info->phdrs[i].p_type == PT_LOAD && (elf_info->phdrs[i].p_flags & PF_X)) {
             elf_info->exec_index = i;
             break;
         }
     }
-    if (elf_info->exec_index == -1) {
-        pr_error("No executable segment found\n");
-        goto out;
-    }
+    // Don't fail here if no executable segment is found
 
     mark_first_sections_for_segments(elf_info);
     // Find the debug_loc section index
-    Dwarf_Error err;
-    int dwf_r = dwarf_elf_init(elf, DW_DLC_READ, NULL, NULL, &elf_info->dbg, &err);
+    __attribute__((cleanup(cleanup_dwarf_error))) DwarfErrorWrapper error = {.dbg = elf_info->dbg};
+
+    int dwf_r = dwarf_elf_init(elf, DW_DLC_READ, NULL, NULL, &elf_info->dbg, &error.error);
     
     switch (dwf_r) {
         case DW_DLV_NO_ENTRY:
             break;
         case DW_DLV_ERROR:
-            pr_error("dwarf_elf_init() failed: %s\n", dwarf_errmsg(err));
-            goto out;
+            pr_error("dwarf_elf_init() failed: %s\n", dwarf_errmsg(error.error));
+            return ERR_FATAL;
     }
 
-    if (dwarf_get_offset_size(elf_info->dbg, &elf_info->dwarf_offset_size, &err) != DW_DLV_OK) {
-        pr_error("Error getting offset size: %s\n", dwarf_errmsg(err));
-        goto out;
+    if (dwarf_get_offset_size(elf_info->dbg, &elf_info->dwarf_offset_size, &error.error) != DW_DLV_OK) {
+        pr_error("Error getting offset size: %s\n", dwarf_errmsg(error.error));
+        return ERR_FATAL;
     }
 
-    r = 0;
-out:
-    return r;
+    return ERR_SUCCESS;
 }
 
 static void adjust_program_headers(ElfInfo *info, AdjInfo *adj_info) {
@@ -1150,24 +1376,36 @@ static void adjust_program_headers(ElfInfo *info, AdjInfo *adj_info) {
 
     for (size_t i = 0; i < info->phnum; i++) {
         GElf_Phdr *phdr = &info->phdrs[i];
-
-        if (i == (size_t)info->first_load_index) {
+        if (phdr->p_type == PT_PHDR) {
+            continue;
+        }
+        if ( i == (size_t)info->first_load_index) {
             phdr->p_align = HUGE_PAGE_SIZE;
         }
  
         if (phdr->p_vaddr >= (size_t)adj_info->old_exec_vaddr) {
-            // Program headers that need to be adjusted
+            uint64_t old_end_addr = phdr->p_vaddr + phdr->p_memsz;
+
+            phdr->p_vaddr += adj_info->vaddr_delta;
+            phdr->p_paddr += adj_info->vaddr_delta;
+
+             // Program headers that need to be adjusted
             if (i == (size_t)info->exec_index) {
-                phdr->p_memsz = round_up(phdr->p_memsz, HUGE_PAGE_SIZE);
+                uint64_t old_end_offset_in_page = old_end_addr % PAGE_SIZE;
+                uint64_t offset_in_page = phdr->p_vaddr % PAGE_SIZE;
+                uint64_t memsz = round_up(phdr->p_memsz, HUGE_PAGE_SIZE) - 
+                                  offset_in_page - 
+                                  (PAGE_SIZE - old_end_offset_in_page);
+
+                // calculate the 
+                phdr->p_memsz = memsz;
                 if (adj_info->adjust_offsets) {
                     phdr->p_filesz = phdr->p_memsz;
                     phdr->p_align = HUGE_PAGE_SIZE;
                 }
             } 
 
-            phdr->p_vaddr += adj_info->vaddr_delta;
-            phdr->p_paddr += adj_info->vaddr_delta;
-        }
+       }
 
         if (adj_info->adjust_offsets) {
             // The executable segment is aligned to huge page, the following
@@ -1178,6 +1416,7 @@ static void adjust_program_headers(ElfInfo *info, AdjInfo *adj_info) {
                 phdr->p_vaddr = round_down(phdr->p_vaddr, HUGE_PAGE_SIZE);
                 phdr->p_paddr = round_down(phdr->p_paddr, HUGE_PAGE_SIZE);
             } else if (phdr->p_offset > adj_info->old_exec_offset) {
+                // Note that section_offset_delta is also for next sections
                 phdr->p_offset += adj_info->section_offset_delta;
             }
         }
@@ -1240,7 +1479,6 @@ static void adjust_entry_point(ElfInfo *info, AdjInfo *adj_info) {
 
 static int adjust_dynamic_section(ElfInfo *info, AdjInfo *adj_info) {
     size_t n_updated = 0;
-    int r = -1;
 
     for (size_t i = 0; i < info->shnum; i++) {
         GElf_Shdr *shdr = &info->sections[i].shdr;
@@ -1261,7 +1499,7 @@ static int adjust_dynamic_section(ElfInfo *info, AdjInfo *adj_info) {
             for (int j = 0; j < ndyn; j++) {
                 if (gelf_getdyn(data, j, &dyn) != &dyn) {
                     pr_error("gelf_getdyn failed: %s\n", elf_errmsg(-1));
-                    goto out;
+                    return -1;
                 }
 
                 switch (dyn.d_tag) {
@@ -1277,6 +1515,10 @@ static int adjust_dynamic_section(ElfInfo *info, AdjInfo *adj_info) {
                     case DT_INIT_ARRAY:
                     case DT_FINI_ARRAY:
                     case DT_X86_64_PLT:
+                    case DT_GNU_HASH:
+                    case DT_VERSYM:
+                    case DT_VERNEED:
+                    case DT_VERDEF:
                     {
                         uint64_t old_addr = dyn.d_un.d_ptr;
                         uint64_t new_addr = calc_adjusted_addr(adj_info, old_addr);
@@ -1288,7 +1530,7 @@ static int adjust_dynamic_section(ElfInfo *info, AdjInfo *adj_info) {
 
                             if (gelf_update_dyn(data, j, &dyn) == 0) {
                                 pr_error("gelf_update_dyn failed: %s\n", elf_errmsg(-1));
-                                goto out;
+                                return -1;
                             }
                         }
                         break;
@@ -1301,14 +1543,11 @@ static int adjust_dynamic_section(ElfInfo *info, AdjInfo *adj_info) {
     if (n_updated > 0) {
         pr_info("Updated %zu dynamic section entries\n", n_updated);
     }
-    r = 0;
-out:
-    return r;
+    return 0;
 }
 
 static int adjust_symbols(ElfInfo *info, AdjInfo *adj_info) {
     size_t n_updated = 0;
-    int r = -1;
 
     for (size_t i = 0; i < info->shnum; i++) {
         struct elf_section *sec = &info->sections[i];
@@ -1333,19 +1572,38 @@ static int adjust_symbols(ElfInfo *info, AdjInfo *adj_info) {
                 GElf_Sym sym;
                 if (gelf_getsym(data, j, &sym) != &sym) {
                     pr_error("gelf_getsym failed: %s\n", elf_errmsg(-1));
-                    goto out;
+                    return -1;
+                }
+
+                // Skip undefined symbols or symbols with special section indices
+                if (sym.st_shndx == SHN_UNDEF || 
+                    sym.st_shndx == SHN_ABS ||
+                    sym.st_shndx >= SHN_LORESERVE) {
+                    continue;
+                }
+                
+                // Skip TLS symbols - their values are TLS offsets, not addresses
+                if (GELF_ST_TYPE(sym.st_info) == STT_TLS) {
+                    continue;
+                }
+                
+                // Skip symbols with value 0 (likely undefined or special)
+                if (sym.st_value == 0) {
+                    continue;
                 }
 
                 uint64_t old_addr = sym.st_value;
                 uint64_t new_addr = calc_adjusted_addr(adj_info, old_addr);
 
                 if (old_addr != new_addr) {
-                    pr_debug("Updating 0x%lx -> 0x%lx (symbol)\n", old_addr, new_addr);
+                    // print symbol name
+                    const char *name = elf_strptr(info->elf, shdr->sh_link, sym.st_name);
+                    pr_debug("Updating 0x%lx -> 0x%lx (symbol %s)\n", old_addr, new_addr, name);
                     sym.st_value = new_addr;
                     n_updated++;
                     if (gelf_update_sym(data, j, &sym) == 0) {
                         pr_error("gelf_update_sym failed: %s\n", elf_errmsg(-1));
-                        goto out;
+                        return -1;
                     }
                 }
             }
@@ -1354,14 +1612,11 @@ static int adjust_symbols(ElfInfo *info, AdjInfo *adj_info) {
     }
     if (n_updated > 0)
         pr_info("Updated %zu symbols\n", n_updated);
-    r = 0;
-out:
-    return r;
+    return 0;
 }
 
 static int adjust_relocations(ElfInfo *info, AdjInfo *adj_info) {
     size_t n_updated = 0;
-    int r = -1;
 
     for (size_t i = 0; i < info->shnum; i++) {
         struct elf_section *sec = &info->sections[i];
@@ -1382,7 +1637,7 @@ static int adjust_relocations(ElfInfo *info, AdjInfo *adj_info) {
 
                 if (gelf_getrela(data, j, &rela) != &rela) {
                     pr_error("gelf_getrela failed: %s\n", elf_errmsg(-1));
-                    goto out;
+                    return -1;
                 }
                 
                 GElf_Addr old_offset = rela.r_offset;
@@ -1395,14 +1650,18 @@ static int adjust_relocations(ElfInfo *info, AdjInfo *adj_info) {
                     
                     if (gelf_update_rela(data, j, &rela) == 0) {
                         pr_error("gelf_update_rela failed: %s\n", elf_errmsg(-1));
-                        goto out;
+                        return -1;
                     }
                 }
 
                 switch (ELF64_R_TYPE(rela.r_info)) {
+                    // x86_64 relocations
                     case R_X86_64_RELATIVE64:
                     case R_X86_64_RELATIVE:
                     case R_X86_64_IRELATIVE:
+                    // ARM64 relocations  
+                    case R_AARCH64_RELATIVE:
+                    case R_AARCH64_IRELATIVE:
                         Elf64_Sxword old_addend = rela.r_addend;
                         Elf64_Sxword new_addend = calc_adjusted_addr(adj_info, old_addend);
 
@@ -1413,26 +1672,45 @@ static int adjust_relocations(ElfInfo *info, AdjInfo *adj_info) {
 
                             if (gelf_update_rela(data, j, &rela) == 0) {
                                 pr_error("gelf_update_rela failed: %s\n", elf_errmsg(-1));
-                                goto out;
+                                return -1;
                             }
                         }
                         // fallthrough
                     case R_X86_64_JUMP_SLOT:
+                    case R_AARCH64_JUMP_SLOT:
                         if (adjust_addr_in_payload(info, adj_info, old_offset)) {
-                            goto out;
+                            return -1;
                         }
                         break;
+                    case R_X86_64_COPY:
                     case R_X86_64_64:
                     case R_X86_64_GLOB_DAT:
                     case R_X86_64_TPOFF64:
                     case R_X86_64_DTPMOD64:
                     case R_X86_64_DTPOFF64:
-                        // do nothing
+                    case R_AARCH64_COPY:
+                    case R_AARCH64_ABS64:
+                    case R_AARCH64_GLOB_DAT:
+                    case R_AARCH64_TLS_TPREL:
+                    case R_AARCH64_TLS_DTPMOD:
+                    case R_AARCH64_TLS_DTPREL:
+                    case R_AARCH64_TLSDESC:
+                    case R_AARCH64_TLSDESC_CALL:
+                    case R_AARCH64_TLSDESC_ADR_PREL21:
+                    case R_AARCH64_TLSDESC_ADR_PAGE21:
+                    case R_AARCH64_TLSDESC_LD64_LO12:
+                    case R_AARCH64_TLSDESC_ADD_LO12:
+                    case R_AARCH64_TLSDESC_OFF_G1:
+                    case R_AARCH64_TLSDESC_OFF_G0_NC:
+                    case R_AARCH64_TLSDESC_LDR:
+                    case R_AARCH64_TLSDESC_ADD:
+                    case R_AARCH64_TLSDESC_LD_PREL19:
+                        // do nothing - TLS descriptor relocations should not be adjusted
                         break;
                     default:
                         // crash
                         pr_error("Unsupported relocation type: %ld\n", ELF64_R_TYPE(rela.r_info));
-                        goto out;
+                        return -1;
                 }
             }
         }
@@ -1440,22 +1718,19 @@ static int adjust_relocations(ElfInfo *info, AdjInfo *adj_info) {
     }
     if (n_updated > 0)
         pr_info("Updated %zu relocations\n", n_updated);
-    r = 0;
-out:
-    return r;
+    return 0;
 }
 
 static int adjust_relr(ElfInfo *info, AdjInfo *adj_info) {
     size_t n_updated_direct = 0;
     size_t n_updated_indirect = 0;
-    int r = -1;
 
     for (size_t i = 0; i < info->shnum; i++) {
         struct elf_section *sec = &info->sections[i];
 
         if (sec->shdr.sh_type == SHT_RELR) {
             if (get_section_data(&info->sections[i]) < 0) {
-                goto out;
+                return -1;
             }
 
             size_t num_entries = sec->size / sizeof(GElf_Relr);
@@ -1478,8 +1753,9 @@ static int adjust_relr(ElfInfo *info, AdjInfo *adj_info) {
                     }
                     // We still did not update the section offsets, so we use the old
                     // address when updating.
-                    if (adjust_addr_in_payload(info, adj_info, addr))
-                        goto out;
+                    if (adjust_addr_in_payload(info, adj_info, addr)) {
+                        return -1;
+                    }
                     addr += sizeof(GElf_Addr);
                 } else {
                     // Bitmap entry
@@ -1488,7 +1764,7 @@ static int adjust_relr(ElfInfo *info, AdjInfo *adj_info) {
 
                         if ((relr & 1) != 0 && bitmap_addr > adj_info->old_exec_vaddr) {
                             if (adjust_addr_in_payload(info, adj_info, bitmap_addr)) {
-                                goto out;
+                                return -1;
                             }
                             n_updated_indirect++;
                         }
@@ -1505,9 +1781,7 @@ static int adjust_relr(ElfInfo *info, AdjInfo *adj_info) {
     if (n_updated_indirect > 0) {
         pr_info("Updated %zu relr bitmap entries\n", n_updated_indirect);
     }
-    r = 0;
-out:
-    return r;
+    return 0;
 }
 
 static int adjust_stapsdt(ElfInfo *elf_info, AdjInfo *adj_info) {
@@ -1518,7 +1792,6 @@ static int adjust_stapsdt(ElfInfo *elf_info, AdjInfo *adj_info) {
     }
     assert(sec->shdr.sh_type != SHT_PROGBITS);
     
-    int r = -1;
     size_t adj = 0;
     while (adj + sizeof(Elf64_Nhdr) <= sec->size) {
         Elf64_Nhdr *nhdr = (Elf64_Nhdr *)(sec->data + adj);
@@ -1551,13 +1824,11 @@ static int adjust_stapsdt(ElfInfo *elf_info, AdjInfo *adj_info) {
 
     if (n_updated > 0) {
         if (update_section_data(elf_info, sec)) {
-            goto out;
+            return -1;
         }
         pr_info("Updated %zu stapsdt addresses\n", n_updated);
     }
-    r = 0;
-out:
-    return r;
+    return 0;
 }
 
 static int get_section_data_uncached(struct elf_section *sec) {
@@ -1565,7 +1836,6 @@ static int get_section_data_uncached(struct elf_section *sec) {
         return 0;
     
     size_t n_data_desc = 0;
-    size_t index = 0;
 
     Elf_Data *prev = NULL;
     // Count how many data descriptors are in the section
@@ -1575,8 +1845,11 @@ static int get_section_data_uncached(struct elf_section *sec) {
     sec->_data_count = n_data_desc;
     assert(n_data_desc > 0 && "No data descriptors found in section");
     assert(n_data_desc == 1 && "Multiple data descriptors in section are still not supported");
-    sec->_data = malloc(index * sizeof(sec->_data));
-    assert(sec->_data && "Failed to allocate memory for Elf_Data array");
+    sec->_data = malloc(n_data_desc * sizeof(sec->_data));
+    if (sec->_data == NULL) {
+        pr_error("Failed to allocate memory for Elf_Data array\n");
+        return -1;
+    }
 
     prev = NULL;
     for (size_t i = 0; i < n_data_desc; i++) {
@@ -1593,6 +1866,10 @@ static int get_section_data_uncached(struct elf_section *sec) {
         newdata->d_type = data->d_type;
         newdata->d_version = data->d_version;
         newdata->d_buf = malloc(data->d_size);
+        if (newdata->d_buf == NULL) {
+            pr_error("Failed to allocate memory for section data\n");
+            return -1;
+        }
         newdata->d_size = data->d_size;
         memcpy(newdata->d_buf, data->d_buf, data->d_size);
         sec->_data[0]->d_size = 0;
@@ -1603,7 +1880,7 @@ static int get_section_data_uncached(struct elf_section *sec) {
 }
 
 static int update_section_data(ElfInfo *elf_info, struct elf_section *sec) {
-    unsigned char *compressed_buf = NULL;
+    __attribute__((cleanup(cleanup_free_uchar))) unsigned char *compressed_buf = NULL;
 
     if (is_section_no_data(sec)) {
         return 0;
@@ -1622,7 +1899,7 @@ static int update_section_data(ElfInfo *elf_info, struct elf_section *sec) {
 
                 if (compress2(compressed_buf + sizeof(Elf64_Chdr), &compressed_size, sec->data, sec->size, 9) != Z_OK) {
                     pr_error("Failed to compress %s section\n", sec->name);
-                    goto do_err;
+                    return -1;
                 }
                 break;
             case ELFCOMPRESS_ZSTD:
@@ -1634,12 +1911,12 @@ static int update_section_data(ElfInfo *elf_info, struct elf_section *sec) {
                 if (ZSTD_isError(compressed_size)) {
                     pr_error("Failed to compress %s section: %s\n", sec->name, 
                              ZSTD_getErrorName(compressed_size));
-                    goto do_err;
+                    return -1;
                 }
                 break;
             default:
                 pr_error("Unsupported compression type\n");
-                goto do_err;
+                return -1;
         }
         
         Elf64_Chdr *chdr = (Elf64_Chdr *)compressed_buf;
@@ -1652,6 +1929,7 @@ static int update_section_data(ElfInfo *elf_info, struct elf_section *sec) {
         newdata->d_type = ELF_T_BYTE;
         newdata->d_version = EV_CURRENT;
         newdata->d_buf = compressed_buf;
+        compressed_buf = NULL;      // we changed ownership
         newdata->d_size = compressed_size + sizeof(Elf64_Chdr);
         sec->_data[0]->d_size = 0;
         sec->_data[0] = newdata;
@@ -1664,6 +1942,10 @@ static int update_section_data(ElfInfo *elf_info, struct elf_section *sec) {
         if (false) {
             if (sec->_data[0]->d_size > sec->size) {
                 sec->_data[0] = malloc(sec->size);
+                if (sec->_data[0] == NULL) {
+                    pr_error("Failed to allocate memory for section data\n");
+                    return -1;
+                }
             }
             memcpy(sec->_data[0]->d_buf, sec->data, sec->size);
         }
@@ -1674,9 +1956,6 @@ static int update_section_data(ElfInfo *elf_info, struct elf_section *sec) {
     mark_section_data_dirty(sec);
 
     return 0;
-do_err:
-    free(compressed_buf);
-    return -1;
 }
 
 static void *read_debug_table_length(void **p, bool *is_64bit, void *end) {
@@ -1702,7 +1981,7 @@ static void *read_debug_header(ElfInfo *elf_info, void **p, void **unit_end,
     if (unit_start == *unit_end) {
         *version = 0;
         *address_size = 0;
-        goto out;
+        return unit_start;
     }
 
     // Read version number
@@ -1716,13 +1995,11 @@ static void *read_debug_header(ElfInfo *elf_info, void **p, void **unit_end,
         *address_size = elf_info->ehdr.e_ident[EI_CLASS] == ELFCLASS64 ? 8 : 4;
     }
 
-out:
     return unit_start;
 }
 
 static int adjust_debug_aranges(ElfInfo *elf_info, AdjInfo *adj_info)
 {
-    int r = -1;
     size_t n_updated = 0;
     
     struct elf_section *sec = get_debug_section(elf_info, DW_SECT_ARANGES);
@@ -1762,18 +2039,15 @@ static int adjust_debug_aranges(ElfInfo *elf_info, AdjInfo *adj_info)
 
     if (n_updated > 0) {
         if (update_section_data(elf_info, sec) != 0) {
-            goto out;
+            return -1;
         }
         pr_info("Updated %zu aranges\n", n_updated);
     }
 
-    r = 0;
-out:
-    return r;
+    return 0;
 }
 
 static int adjust_debug_line(ElfInfo *elf_info, AdjInfo *adj_info) {
-    int r = -1;
     size_t n_updated = 0;
 
     struct elf_section *sec = get_debug_section(elf_info, DW_SECT_LINE);
@@ -1822,49 +2096,26 @@ static int adjust_debug_line(ElfInfo *elf_info, AdjInfo *adj_info) {
 
         // For DWARF 5, handle the directory and file name tables differently
         if (version >= 5) {
-            // Directory table
-            uint8_t directory_entry_format_count = buf_uread(&p, 1, unit_end);
+            // Once for directory table, once for file name table
+            for (int table = 0; table < 2; table++) {
+                uint8_t entry_format_count = buf_uread(&p, 1, unit_end);
 
-            uint64_t *content_types = malloc(directory_entry_format_count * sizeof(uint64_t));
-            uint64_t *forms = malloc(directory_entry_format_count * sizeof(uint64_t));
+                __attribute__((cleanup(cleanup_free_p_uint64))) uint64_t *content_types = malloc(entry_format_count * sizeof(uint64_t));
+                __attribute__((cleanup(cleanup_free_p_uint64))) uint64_t *forms = malloc(entry_format_count * sizeof(uint64_t));
 
-            for (int i = 0; i < directory_entry_format_count; i++) {
-                content_types[i] = buf_uleb128_decode(&p, unit_end);
-                forms[i] = buf_uleb128_decode(&p, unit_end);
-            }
+                for (int i = 0; i < entry_format_count; i++) {
+                    content_types[i] = buf_uleb128_decode(&p, unit_end);
+                    forms[i] = buf_uleb128_decode(&p, unit_end);
+                }
 
-            uint64_t directories_count = buf_uleb128_decode(&p, unit_end);
+                uint64_t entries_count = buf_uleb128_decode(&p, unit_end);
 
-            for (uint64_t i = 0; i < directories_count; i++) {
-                for (int j = 0; j < directory_entry_format_count; j++) {
-                    skip_form_content(forms[j], &p, address_size, elf_info->dwarf_offset_size, unit_end);
+                for (uint64_t i = 0; i < entries_count; i++) {
+                    for (int j = 0; j < entry_format_count; j++) {
+                        skip_form_content(forms[j], &p, address_size, elf_info->dwarf_offset_size, unit_end);
+                    }
                 }
             }
-
-            free(content_types);
-            free(forms);
-
-            // File name table
-            uint8_t file_name_entry_format_count = buf_uread(&p, 1, unit_end);
-
-            content_types = malloc(file_name_entry_format_count * sizeof(uint64_t));
-            forms = malloc(file_name_entry_format_count * sizeof(uint64_t));
-
-            for (int i = 0; i < file_name_entry_format_count; i++) {
-                content_types[i] = buf_uleb128_decode(&p, unit_end);
-                forms[i] = buf_uleb128_decode(&p, unit_end);
-            }
-
-            uint64_t file_names_count = buf_uleb128_decode(&p, unit_end);
-
-            for (uint64_t i = 0; i < file_names_count; i++) {
-                for (int j = 0; j < file_name_entry_format_count; j++) {
-                    skip_form_content(forms[j], &p, address_size, elf_info->dwarf_offset_size, unit_end);
-                }
-            }
-
-            free(content_types);
-            free(forms);
         } else {
             // For DWARF 2-4, handle include_directories and file_names
             while (p < unit_end) {
@@ -1923,14 +2174,12 @@ static int adjust_debug_line(ElfInfo *elf_info, AdjInfo *adj_info) {
     // Write back the modified .debug_line section
     if (n_updated > 0) {
         if (update_section_data(elf_info, sec) != 0) {
-            goto out;
+            return -1;
         }
         pr_info("Updated %zu .debug_line entries\n", n_updated);
     }
 
-    r = 0;
-out:
-    return r;
+    return 0;
 }
 
 static int adjust_debug_rnglists(ElfInfo *elf_info, AdjInfo *adj_info) {
@@ -1940,8 +2189,6 @@ static int adjust_debug_rnglists(ElfInfo *elf_info, AdjInfo *adj_info) {
     if (!sec)
         return 0;
     
-    int r = -1;
-
     void *p = sec->data;
     void *end = sec->data + sec->size;
 
@@ -1990,7 +2237,7 @@ static int adjust_debug_rnglists(ElfInfo *elf_info, AdjInfo *adj_info) {
                     break;
                 default:
                     pr_error("Unknown range list entry: 0x%x\n", range_list_entry);
-                    goto out;
+                    return -1;
             }
         }
 
@@ -1999,22 +2246,13 @@ static int adjust_debug_rnglists(ElfInfo *elf_info, AdjInfo *adj_info) {
 
     if (n_updated > 0) {
         if (update_section_data(elf_info, sec) != 0) {
-            goto out;
+            return -1;
         }
         pr_info("Updated %zu rnglist entries\n", n_updated);
     }
 
-    r = 0;
-
-out:
-    return r;
+    return 0;
 }
-
-typedef struct {
-    uint64_t offset;
-    uint8_t address_size;
-    uint64_t unit_size;
-} UnitInfo;
 
 static int compare_unit_info(const void *a, const void *b) {
     return ((const UnitInfo*)a)->offset - ((const UnitInfo*)b)->offset;
@@ -2041,7 +2279,6 @@ static UnitInfo* find_unit(UnitInfo *units, size_t unit_count, uint64_t target_o
 
 static int adjust_debug_loclists(ElfInfo *elf_info, AdjInfo *adj_info) {
     size_t n_updated = 0;
-    int r = -1;
     struct elf_section *sec = get_debug_section(elf_info, DW_SECT_LOCLISTS);
  
     if (!sec)
@@ -2051,7 +2288,7 @@ static int adjust_debug_loclists(ElfInfo *elf_info, AdjInfo *adj_info) {
     void *end = sec->data + sec->size;
 
     // First pass: collect unit information
-    UnitInfo *units = NULL;
+    __attribute__((cleanup(cleanup_free_unitinfo))) UnitInfo *units = NULL;
     size_t unit_count = 0, unit_capacity = 0;
     while (p < end) {
         void *unit_start, *unit_end;
@@ -2070,7 +2307,7 @@ static int adjust_debug_loclists(ElfInfo *elf_info, AdjInfo *adj_info) {
             units = realloc(units, unit_capacity * sizeof(UnitInfo));
             if (!units) {
                 pr_error("Memory allocation failed\n");
-                goto out;
+                return -1;
             }
         }
 
@@ -2145,7 +2382,7 @@ static int adjust_debug_loclists(ElfInfo *elf_info, AdjInfo *adj_info) {
                 default:
                     pr_error("Unknown location list entry type: %d at offset %lx\n", entry_type,
                              (size_t)(p - sec->data) - 1);
-                    goto out;
+                    return -1;
             }
         }
     }
@@ -2153,26 +2390,21 @@ static int adjust_debug_loclists(ElfInfo *elf_info, AdjInfo *adj_info) {
     // Write back the modified .debug_loclists section
     if (n_updated > 0) {
         if (update_section_data(elf_info, sec) != 0) {
-            goto out;
+            return -1;
         }
         pr_info("Updated %zu .debug_loclists entries\n", n_updated);
     }
-    
-    r = 0;
-out:
-    free(units);
-    return r;
+
+    return 0;    
 }
 
 static int write_elf(ElfInfo *elf_info) {
-    int r = -1;
-    
     // First update the sections - their sizes might have changed
     for (size_t i = 0; i < elf_info->shnum; i++) {
         struct elf_section *sec = &elf_info->sections[i];
         if (sec->is_dirty) {
             if (update_section_data(elf_info, sec) != 0) {
-                goto out;
+                return -1;
             }
         }
     }
@@ -2180,14 +2412,14 @@ static int write_elf(ElfInfo *elf_info) {
     // Update ELF header
     if (gelf_update_ehdr(elf_info->elf, &elf_info->ehdr) == 0) {
         pr_error("gelf_update_ehdr: %s", elf_errmsg(-1));
-        goto out;
+        return -1;
     }
 
     // Update program headers
     for (size_t i = 0; i < elf_info->phnum; i++) {
         if (gelf_update_phdr(elf_info->elf, i, &elf_info->phdrs[i]) == 0) {
             pr_error("Failed to update program header %zu: %s\n", i, elf_errmsg(-1));
-            goto out;
+            return -1;
         }
     }
 
@@ -2196,18 +2428,17 @@ static int write_elf(ElfInfo *elf_info) {
         struct elf_section *sec = &elf_info->sections[i];
         if (gelf_update_shdr(sec->scn, &sec->shdr) == 0) {
             pr_error("Failed to update section header %zu: %s\n", i, elf_errmsg(-1));
-            goto out;
+            return -1;
         }
     }
 
     // Write changes to file
     if (elf_update(elf_info->elf, ELF_C_WRITE) < 0) {
         pr_error("elf_update failed: %s\n", elf_errmsg(-1));
-        goto out;
+        return -1;
     }
-    r = 0;
-out:
-    return r;
+    
+    return 0;
 }
 
 static int update_buildid(ElfInfo *elf_info) {
@@ -2218,7 +2449,6 @@ static int update_buildid(ElfInfo *elf_info) {
     if (sec == NULL)
         return 0;
 
-    int r = -1;
     assert(sec->shdr.sh_type == SHT_NOTE);
 
     size_t adj = 0;
@@ -2239,23 +2469,160 @@ static int update_buildid(ElfInfo *elf_info) {
     }
     if (n_updated > 0) {
         if (update_section_data(elf_info, sec))
-            goto out;
+            return -1;
         pr_info("Updated %zu build-id entries\n", n_updated);
     }
-    r = 0;
-out:
-    return r;
+    return 0;
 }
+
+// Helper structure for sorting PT_LOAD segments
+struct segment_sort_entry {
+    size_t original_index; // Original index in elf_info->phdrs
+    GElf_Addr vaddr;       // Virtual address for sorting
+};
+
+// Comparison function for qsort to sort segments by p_vaddr
+static int compare_segment_sort_entries(const void *a, const void *b) {
+    const struct segment_sort_entry *sa = (const struct segment_sort_entry *)a;
+    const struct segment_sort_entry *sb = (const struct segment_sort_entry *)b;
+    if (sa->vaddr < sb->vaddr) return -1;
+    if (sa->vaddr > sb->vaddr) return 1;
+    return 0;
+}
+
+static int extend_segments_to_hugepage_boundaries(ElfInfo *elf_info) {
+    pr_info("Starting stage: Extend segments to huge-page boundaries if they do not overlap the next segment.\n");
+
+    size_t num_load_segments = 0;
+    for (size_t i = 0; i < elf_info->phnum; i++) {
+        if (elf_info->phdrs[i].p_type == PT_LOAD) {
+            num_load_segments++;
+        }
+    }
+
+    if (num_load_segments == 0) {
+        pr_info("No PT_LOAD segments found to extend.\n");
+        return 0;
+    }
+
+    struct segment_sort_entry *sorted_load_segments = malloc(num_load_segments * sizeof(struct segment_sort_entry));
+    if (!sorted_load_segments) {
+        pr_error("Failed to allocate memory for sorted_load_segments\n");
+        return -1;
+    }
+
+    size_t current_load_segment_idx = 0;
+    for (size_t i = 0; i < elf_info->phnum; i++) {
+        if (elf_info->phdrs[i].p_type == PT_LOAD) {
+            sorted_load_segments[current_load_segment_idx].original_index = i;
+            sorted_load_segments[current_load_segment_idx].vaddr = elf_info->phdrs[i].p_vaddr;
+            current_load_segment_idx++;
+        }
+    }
+
+    qsort(sorted_load_segments, num_load_segments, sizeof(struct segment_sort_entry), compare_segment_sort_entries);
+
+    for (size_t i = 0; i < num_load_segments; i++) {
+        size_t phdr_idx = sorted_load_segments[i].original_index;
+        GElf_Phdr *phdr = &elf_info->phdrs[phdr_idx];
+        bool is_writable_segment = (phdr->p_flags & PF_W);
+
+        GElf_Xword original_memsz = phdr->p_memsz;
+        GElf_Xword original_filesz = phdr->p_filesz;
+        bool segment_modified = false;
+
+        // --- Determine potential memsz extension ---
+        GElf_Addr current_mem_end = phdr->p_vaddr + original_memsz;
+        GElf_Addr target_mem_end_aligned = round_up(current_mem_end, HUGE_PAGE_SIZE);
+        GElf_Xword new_memsz_if_aligned = target_mem_end_aligned - phdr->p_vaddr;
+
+        bool memsz_alignment_increases_size = (new_memsz_if_aligned > original_memsz);
+        bool memsz_extension_safe_from_overlap = true; 
+
+        if (memsz_alignment_increases_size) {
+            if (i + 1 < num_load_segments) { 
+                GElf_Phdr *next_phdr = &elf_info->phdrs[sorted_load_segments[i+1].original_index];
+                if ((phdr->p_vaddr + new_memsz_if_aligned) > next_phdr->p_vaddr) {
+                    memsz_extension_safe_from_overlap = false;
+                    pr_debug("Segment %zu (vaddr 0x%lx) memsz extension to 0x%llx skipped: would overlap next segment at 0x%llx.\n",
+                             phdr_idx, phdr->p_vaddr, (unsigned long long)new_memsz_if_aligned,
+                             (unsigned long long)next_phdr->p_vaddr);
+                }
+            }
+        }
+        
+        bool can_potentially_extend_memsz = memsz_alignment_increases_size && memsz_extension_safe_from_overlap;
+
+        // --- Determine potential filesz extension ---
+        GElf_Off current_filesz_end_offset = phdr->p_offset + original_filesz;
+        GElf_Off target_filesz_end_offset_aligned = round_up(current_filesz_end_offset, HUGE_PAGE_SIZE);
+        GElf_Xword new_filesz_if_aligned = target_filesz_end_offset_aligned - phdr->p_offset;
+        
+        bool filesz_alignment_increases_size = (new_filesz_if_aligned > original_filesz);
+
+        if (is_writable_segment) {
+            if (can_potentially_extend_memsz) {
+                pr_info("Segment %zu (vaddr 0x%lx, writable): Extending memsz 0x%llx -> 0x%llx\n",
+                        phdr_idx, phdr->p_vaddr,
+                        (unsigned long long)original_memsz, (unsigned long long)new_memsz_if_aligned);
+                phdr->p_memsz = new_memsz_if_aligned;
+                segment_modified = true;
+            }
+        } else { // Non-writable segment
+            // Joint aligned extension is only possible if both memsz and filesz can be extended,
+            // and the new filesz does not exceed the new memsz.
+            bool perform_joint_aligned_extension =
+                can_potentially_extend_memsz && filesz_alignment_increases_size &&
+                (new_filesz_if_aligned <= new_memsz_if_aligned);
+
+            if (perform_joint_aligned_extension) {
+                pr_info("Segment %zu (vaddr 0x%lx, non-writable): Extending memsz 0x%llx -> 0x%llx AND filesz 0x%llx -> 0x%llx (jointly aligned)\n",
+                        phdr_idx, phdr->p_vaddr,
+                        (unsigned long long)original_memsz, (unsigned long long)new_memsz_if_aligned,
+                        (unsigned long long)original_filesz, (unsigned long long)new_filesz_if_aligned);
+                phdr->p_memsz = new_memsz_if_aligned;
+                phdr->p_filesz = new_filesz_if_aligned;
+                segment_modified = true;
+            } else {
+                // Memsz is NOT extended based on the joint rule (or couldn't be extended in the first place).
+                // phdr->p_memsz is still original_memsz at this point.
+                // Try to extend filesz independently, capped by the current (original) phdr->p_memsz.
+                if (filesz_alignment_increases_size) {
+                    GElf_Xword filesz_to_set = (new_filesz_if_aligned > original_memsz) ?
+                                                original_memsz : new_filesz_if_aligned;
+
+                    if (filesz_to_set > original_filesz) { 
+                        pr_info("Segment %zu (vaddr 0x%lx, non-writable): Memsz not extended (or joint extension failed). Extending filesz 0x%llx -> 0x%llx (capped by original memsz 0x%llx)\n",
+                                phdr_idx, phdr->p_vaddr,
+                                (unsigned long long)original_filesz, (unsigned long long)filesz_to_set,
+                                (unsigned long long)original_memsz);
+                        phdr->p_filesz = filesz_to_set;
+                        segment_modified = true;
+                    }
+                }
+            }
+        }
+        
+        pr_debug("Segment %zu (vaddr 0x%lx) was %smodified by extend_segments_to_hugepage_boundaries.\n",
+                 phdr_idx, phdr->p_vaddr, segment_modified ? "" : "NOT ");
+    }
+
+    free(sorted_load_segments);
+    pr_info("Updated segments to huge-page boundaries.\n");
+    return 0;
+}
+
+
 
 static int adjust_dwarf_info(ElfInfo *elf_info, AdjInfo *adj_info) {
     size_t n_updated = 0;
     Dwarf_Debug dbg = elf_info->dbg;
-    Dwarf_Error error = {0};
+    __attribute__((cleanup(cleanup_dwarf_error))) DwarfErrorWrapper error = { .dbg = dbg };
 
     // Process DWARF information
     Dwarf_Unsigned cu_header_length, abbrev_offset, next_cu_header;
     Dwarf_Half version_stamp, address_size;
-    Dwarf_Die no_die = 0, cu_die = NULL;
+    Dwarf_Die no_die = 0;
     Dwarf_Bool is_info = 1;
     Dwarf_Half header_cu_type, offset_size, extension_size;
     Dwarf_Sig8 type_signature;
@@ -2267,118 +2634,208 @@ static int adjust_dwarf_info(ElfInfo *elf_info, AdjInfo *adj_info) {
         return 0;
     }
 
-    int r = -1;
-
     while (1) {
         int res = dwarf_next_cu_header_d(dbg, is_info, &cu_header_length, &version_stamp,
                                      &abbrev_offset, &address_size, &offset_size,
                                      &extension_size, &type_signature, &typeoffset,
-                                     &next_cu_header, &header_cu_type, &error);
+                                     &next_cu_header, &header_cu_type, &error.error);
 
         if (res == DW_DLV_NO_ENTRY) {
             break;
         }
         if (res != DW_DLV_OK) {
-            pr_error("dwarf_next_cu_header_d: %s\n", dwarf_errmsg(error));
-            goto out;
+            pr_error("dwarf_next_cu_header_d: %s\n", dwarf_errmsg(error.error));
+            return -1;
         }
 
-        res = dwarf_siblingof_b(dbg, no_die, is_info, &cu_die, &error);
+        __attribute__((cleanup(cleanup_dwarf_die))) DwarfDieWrapper cu_die_wrapper = { .dbg = dbg };
+        res = dwarf_siblingof_b(dbg, no_die, is_info, &cu_die_wrapper.die, &error.error);
         if (res != DW_DLV_OK) {
-            pr_error("Failed to get CU DIE: %s\n", dwarf_errmsg(error));
-            goto out;
+            pr_error("Failed to get CU DIE: %s\n", dwarf_errmsg(error.error));
+            return -1;
         }
 
         // Process DIEs and adjust addresses
-        ssize_t n_updated_child = process_die_and_children(elf_info, adj_info, cu_die,
-                                                            cu_die, address_size, offset_size);
+        ssize_t n_updated_child = process_die_and_children(elf_info, adj_info, cu_die_wrapper.die,
+                                                            cu_die_wrapper.die, address_size, offset_size);
         if (n_updated_child > 0) {
             n_updated += n_updated_child;
         }
 
-        dwarf_dealloc(dbg, cu_die, DW_DLA_DIE);
-        cu_die = NULL;
-    
-        if (n_updated_child < 0)
-            goto out;
+        if (n_updated_child < 0) {
+            return -1;
+        }
     }
 
     if (update_section_data(elf_info, sec)) {
-        goto out;
+        return -1;
     }
     if (n_updated > 0) {
         pr_info("Updated %zu DIEs\n", n_updated);
     }
     
-    r = 0;
+    return 0;
+}
 
-out:
-    if (cu_die)
-        dwarf_dealloc(dbg, cu_die, DW_DLA_DIE);
-    return r;
+static int pad_segment_start(ElfInfo *info, AdjInfo *adj_info) {
+    if (!adj_info->adjust_offsets) {
+        return 0;
+    }
+
+    GElf_Phdr *exec_phdr = &info->phdrs[info->exec_index];
+    
+    // Find the first section in the executable segment
+    struct elf_section *first_sec = NULL;
+    GElf_Addr lowest_addr = UINT64_MAX;
+    
+    for (size_t i = 0; i < info->shnum; i++) {
+        struct elf_section *sec = &info->sections[i];
+        
+        // Check if section is in this segment
+        if (sec->shdr.sh_addr >= exec_phdr->p_vaddr && 
+            sec->shdr.sh_addr < exec_phdr->p_vaddr + exec_phdr->p_memsz) {
+            
+            if (sec->shdr.sh_addr < lowest_addr) {
+                first_sec = sec;
+                lowest_addr = sec->shdr.sh_addr;
+            }
+        }
+    }
+
+    if (!first_sec) {
+        pr_error("Could not find first section in executable segment\n");
+        return -1;
+    }
+
+    // Calculate padding needed between segment start and first section
+    GElf_Addr segment_start_addr = round_up(exec_phdr->p_vaddr, HUGE_PAGE_SIZE);
+    size_t padding_size = first_sec->shdr.sh_addr - segment_start_addr;
+    
+    if (padding_size == 0) {
+        return 0;  // No padding needed
+    }
+
+    // Calculate file offset where padding should go
+    GElf_Off padding_offset = exec_phdr->p_offset + (segment_start_addr - exec_phdr->p_vaddr);
+
+    // Create a buffer for the int3 instructions
+    __attribute__((cleanup(cleanup_free))) void *padding = malloc(padding_size);
+    if (!padding) {
+        pr_error("Failed to allocate padding buffer\n");
+        return -1;
+    }
+
+    // Fill the buffer with architecture-specific padding instructions
+    switch (info->ehdr.e_machine) {
+        case EM_X86_64:
+            // Use INT3 (0xCC) for x86_64
+            memset(padding, INT3_OPCODE, padding_size);
+            break;
+        
+        case EM_AARCH64:
+            // Use BRK #0 (0xD4200000) for ARM64
+            // BRK #0 is a 4-byte instruction, so we need to write it repeatedly
+            {
+                uint32_t *pad_ptr = (uint32_t *)padding;
+                size_t num_instructions = padding_size / 4;
+                size_t remaining_bytes = padding_size % 4;
+                
+                for (size_t i = 0; i < num_instructions; i++) {
+                    pad_ptr[i] = ARM64_BRK0_OPCODE;
+                }
+                
+                // Fill any remaining bytes with zeros (should not execute)
+                if (remaining_bytes > 0) {
+                    memset((char *)padding + (num_instructions * 4), 0, remaining_bytes);
+                }
+            }
+            break;
+        
+        default:
+            pr_error("Unsupported architecture: e_machine = %d\n", info->ehdr.e_machine);
+            return -1;
+    }
+
+    // Write the padding directly to the file
+    ssize_t written = pwrite(info->fd, padding, padding_size, padding_offset);
+
+    if (written < 0 || (size_t)written != padding_size) {
+        pr_error("Failed to write padding: %s\n", strerror(errno));
+        return -1;
+    }
+
+    const char *arch_name = (info->ehdr.e_machine == EM_X86_64) ? "int3" : 
+                           (info->ehdr.e_machine == EM_AARCH64) ? "brk #0" : "unknown";
+    pr_info("Added %zu bytes of %s padding at offset 0x%lx before first executable section\n", 
+            padding_size, arch_name, padding_offset);
+
+    return 0;
 }
 
 static int adjust_elf(ElfInfo *info, AdjInfo *adj_info) {
-    int r = -1;
-
     adjust_section_headers(info, adj_info);
     adjust_entry_point(info, adj_info);
 
     adjust_program_headers(info, adj_info);
 
     if (adjust_dynamic_section(info, adj_info))
-        goto out;
+        return -1;
 
     if (adjust_symbols(info, adj_info))
-        goto out;
+        return -1;
 
     if (adjust_relocations(info, adj_info))
-        goto out;
+        return -1;
 
     if (adjust_stapsdt(info, adj_info))
-        goto out;
+        return -1;
 
     if (adjust_relr(info, adj_info))
-        goto out;
+        return -1;
 
     if (adj_info->adjust_debug) {
         if (adjust_dwarf_info(info, adj_info))
-            goto out;
+            return -1;
 
         if (adjust_debug_aranges(info, adj_info))
-            goto out;
+            return -1;
         
         if (adjust_debug_line(info, adj_info))
-            goto out;
+            return -1;
         if (adjust_debug_loclists(info, adj_info))
-            goto out;
+            return -1;
         if (adjust_debug_rnglists(info, adj_info))
-            goto out;
+            return -1;
     }
+
+    // Extend segments to hugepage boundaries if they do not overlap the next segment
+    if (extend_segments_to_hugepage_boundaries(info) != 0) {
+        pr_error("Failed to extend segments to hugepage boundaries\n");
+        return -1;
+    }
+
     pr_info("Adjustments done\n");
-    r = 0;
-out:
-    return r;
+    return 0;
 }
 
-static int init_elf(ElfInfo *elf_info, const char *filename) {
-    int r = -1;
+static ElfInfo *init_elf(const char *filename) {
     int fd = -1;
+
+    ElfInfo *elf_info = calloc(1, sizeof(ElfInfo));
+    if (!elf_info) {
+        pr_error("Failed to allocate ElfInfo\n");
+        return NULL;
+    }
     
     if (elf_version(EV_CURRENT) == EV_NONE) {
         pr_error("elf_version failed: %s\n", elf_errmsg(-1));
-        goto out;
+        goto do_err;
     }
 
     elf_info->filename = filename;
     if ((fd = open(elf_info->filename, O_RDWR)) < 0) {
         perror("open");
-        goto out;
-    }
-
-    if (fd < 0) {
-        perror("open");
-        goto out;
+        goto do_err;
     }
 
     elf_info->fd = fd;
@@ -2386,32 +2843,33 @@ static int init_elf(ElfInfo *elf_info, const char *filename) {
     off_t file_size = lseek(fd, 0, SEEK_END);
     if (file_size < 0) {
         perror("lseek");
-        goto out;
+        goto do_err;
     }
-    
-    r = 0;
-out:
-    return r;
+
+    return elf_info; 
+
+do_err:
+    if (fd >= 0)
+        close(fd);
+    free(elf_info);
+    return NULL;
 }
 
 static int read_elf(ElfInfo *elf_info) {
-    int r = -1;
     Elf *elf;
 
     if ((elf = elf_begin(elf_info->fd, ELF_C_RDWR, NULL)) == NULL) {
         pr_error("elf_begin failed: %s\n", elf_errmsg(-1));
-        goto out;
+        return -1;
     }
 
     if (elf_flagelf(elf, ELF_C_SET, ELF_F_LAYOUT) == 0) {
         pr_error("elf_flagelf failed: %s\n", elf_errmsg(-1));
-        goto out;
+        return -1;
     }
 
     elf_info->elf = elf;
-    r = 0;
-out:
-    return r;
+    return 0;
 }
 
 static void init_sections_ordered_by_offset(ElfInfo *elf_info) {
@@ -2424,26 +2882,110 @@ static void init_sections_ordered_by_offset(ElfInfo *elf_info) {
           sizeof(*elf_info->sections_ordered_by_offset), compare_sections);
 }
 
+// Implements fallback paths for non-standard ELF structures
+static int handle_fallback_hugepage_alignment(ElfInfo *info) {
+    pr_info("Entering fallback path for hugepage alignment\n");
+    
+    // Flag to track if we found and modified at least one LOAD segment
+    bool modified_any_segment = false;
+    
+    // First, find the first PT_LOAD segment
+    ssize_t first_load_idx = -1;
+    for (size_t i = 0; i < info->phnum; i++) {
+        if (info->phdrs[i].p_type == PT_LOAD) {
+            first_load_idx = i;
+            break;
+        }
+    }
+    
+    if (first_load_idx == -1) {
+        pr_error("No PT_LOAD segments found, cannot apply fallback\n");
+        return ERR_FATAL;
+    }
+
+    // Count the executable segments
+    int exec_segment_count = 0;
+    for (size_t i = 0; i < info->phnum; i++) {
+        if (info->phdrs[i].p_type == PT_LOAD && (info->phdrs[i].p_flags & PF_X)) {
+            exec_segment_count++;
+        }
+    }
+
+    // Adjust the first PT_LOAD segment to use huge page alignment
+    pr_info("Fallback: Adjusting first PT_LOAD segment (index %zd) to use huge page alignment\n", first_load_idx);
+    info->phdrs[first_load_idx].p_align = HUGE_PAGE_SIZE;
+    modified_any_segment = true;
+
+    if (!modified_any_segment) {
+        pr_error("Failed to apply fallback hugepage alignment\n");
+        return ERR_FATAL;
+    }
+
+    // We don't update the build ID in the fallback path since we're only changing alignment
+    // and not modifying code or debug info
+
+    pr_info("Successfully applied fallback hugepage alignment\n");
+    return ERR_SUCCESS;
+}
+
 static int process_elf(const char *filename, uint32_t flags) {
-    ElfInfo *elf_info = calloc(1, sizeof(ElfInfo));
-    int r = -1;
+    __attribute__((cleanup(cleanup_free_elf_info))) ElfInfo *elf_info = init_elf(filename);
 
-    init_elf(elf_info, filename);
-
+    if (elf_info == NULL) {
+        return ERR_FATAL;
+    }
+    
     if (read_elf(elf_info) != 0) {
         pr_error("Failed to read ELF file\n");
-        goto out;
+        return ERR_FATAL;
     }
 
     if (parse_elf(elf_info) != 0) {
-        goto out;
+        return ERR_FATAL;
     }
 
     init_sections_ordered_by_offset(elf_info);
 
     if (elf_info->ehdr.e_type != ET_DYN) {
-        pr_error("Input file is not a process independent code\n");
-        goto out;
+        pr_error("Input file is not position-independent code, trying fallback path\n");
+        if (handle_fallback_hugepage_alignment(elf_info) != 0) {
+            return ERR_FATAL;
+        }
+        
+        // Don't update the build ID in the fallback path
+        
+        // Write changes back to the ELF file
+        if (write_elf(elf_info)) {
+            pr_error("Failed to write ELF file\n");
+            return ERR_FATAL;
+        }
+        
+        return ERR_SUCCESS;
+    }
+
+    // Multiple executable segments check
+    int exec_count = 0;
+    for (size_t i = 0; i < elf_info->phnum; i++) {
+        if (elf_info->phdrs[i].p_type == PT_LOAD && (elf_info->phdrs[i].p_flags & PF_X)) {
+            exec_count++;
+        }
+    }
+    
+    if (exec_count > 1) {
+        pr_error("Multiple executable segments found (%d), trying fallback path\n", exec_count);
+        if (handle_fallback_hugepage_alignment(elf_info) != 0) {
+            return ERR_FATAL;
+        }
+        
+        // Don't update the build ID in the fallback path
+        
+        // Write changes back to the ELF file
+        if (write_elf(elf_info)) {
+            pr_error("Failed to write ELF file\n");
+            return ERR_FATAL;
+        }
+        
+        return ERR_SUCCESS;
     }
 
     // Get the current executable segment
@@ -2463,12 +3005,14 @@ static int process_elf(const char *filename, uint32_t flags) {
 
     // Calculate the new starting address and offset (aligned to the huge page size)
     uint64_t new_exec_sec_vaddr = round_down(new_p_vaddr_end - old_aligned_p_memsz, exec_phdr.p_align);
+    uint64_t vaddr_delta = new_exec_sec_vaddr - exec_phdr.p_vaddr;
 
     uint64_t segment_offset_delta = round_up_delta(exec_phdr.p_offset, HUGE_PAGE_SIZE);
     uint64_t section_offset_delta = segment_offset_delta + (new_exec_sec_vaddr % HUGE_PAGE_SIZE);
 
     pr_info("Original vaddr: 0x%lx, size: 0x%lx\n", exec_phdr.p_vaddr, exec_phdr.p_memsz);
     pr_info("New vaddr: 0x%lx, new size: 0x%lx\n", new_exec_sec_vaddr, huge_aligned_size);
+    pr_info("vaddr delta: 0x%lx\n", vaddr_delta);
     if (flags & FLAG_FILE_PADDING) {
         pr_info("Segment offset delta: 0x%lx, section offset delta: 0x%lx\n", segment_offset_delta, section_offset_delta);
         pr_info("New offset: 0x%lx\n", new_exec_p_offset);
@@ -2476,7 +3020,7 @@ static int process_elf(const char *filename, uint32_t flags) {
 
     AdjInfo adj_info = {
         .old_exec_vaddr = exec_phdr.p_vaddr,
-        .vaddr_delta = new_exec_sec_vaddr - exec_phdr.p_vaddr,
+        .vaddr_delta = vaddr_delta,
         .old_exec_offset = exec_phdr.p_offset,
         .segment_offset_delta = segment_offset_delta,
         .section_offset_delta = section_offset_delta,
@@ -2486,24 +3030,35 @@ static int process_elf(const char *filename, uint32_t flags) {
 
     // Adjust the ELF structure
     if (adjust_elf(elf_info, &adj_info) != 0) {
-        pr_error("Failed to adjust ELF file\n");
-        goto out;
+        pr_error("Failed to adjust ELF file, trying fallback path\n");
+        if (handle_fallback_hugepage_alignment(elf_info) != 0) {
+            return ERR_FATAL;
+        }
+        
+        // Don't update the build ID in the fallback path
+        
+        // Write changes back to the ELF file
+        if (write_elf(elf_info)) {
+            pr_error("Failed to write ELF file\n");
+            return ERR_FATAL;
+        }
+    } else {
+        // Only update build ID in normal path when we modify code/debug sections
+        update_buildid(elf_info);
+
+        // Write changes back to the ELF file
+        if (write_elf(elf_info)) {
+            pr_error("Failed to write ELF file\n");
+            return ERR_FATAL;
+        }
+        
+        if (pad_segment_start(elf_info, &adj_info)) {
+            pr_error("Failed to pad segment start, but continuing\n");
+            // Not a fatal error, we'll continue
+        }
     }
 
-    update_buildid(elf_info);
-
-    // Write changes back to the ELF file
-    if (write_elf(elf_info)) {
-        pr_error("Failed to write ELF file\n");
-        goto out;
-    }
-
-    r = 0;
-out:
-    elf_end(elf_info->elf);
-    close(elf_info->fd);
-    free_elf_info(elf_info);
-    return r;
+    return ERR_SUCCESS;
 }
 
 static void detailed_usage(const char *progname) {
@@ -2522,7 +3077,7 @@ static void usage(const char *progname) {
 
 int main(int argc, char *argv[]) {
     uint32_t flags = FLAG_DEBUG_UPDATE|FLAG_FILE_PADDING;
-    int r = -1;
+    int r;
     int opt;
 
     while ((opt = getopt(argc, argv, "dpnh")) != -1) {
