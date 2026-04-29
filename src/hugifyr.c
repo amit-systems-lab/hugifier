@@ -1161,7 +1161,7 @@ static void cleanup_free_elf_info(ElfInfo **p_elf_info) {
 
     __attribute__((cleanup(cleanup_dwarf_error))) DwarfErrorWrapper error = {.dbg = elf_info->dbg};
 
-    if (dwarf_finish(elf_info->dbg, &error.error)) {
+    if (elf_info->dbg && dwarf_finish(elf_info->dbg, &error.error)) {
         pr_error("Failed to finish DWARF: %s\n", dwarf_errmsg(error.error));
     }
 
@@ -1353,16 +1353,19 @@ static int parse_elf(ElfInfo *elf_info) {
     __attribute__((cleanup(cleanup_dwarf_error))) DwarfErrorWrapper error = {.dbg = elf_info->dbg};
 
     int dwf_r = dwarf_elf_init(elf, DW_DLC_READ, NULL, NULL, &elf_info->dbg, &error.error);
-    
+
     switch (dwf_r) {
         case DW_DLV_NO_ENTRY:
+            // Stripped binary or no DWARF — leave dbg NULL and skip offset-size probe.
+            elf_info->dbg = NULL;
             break;
         case DW_DLV_ERROR:
             pr_error("dwarf_elf_init() failed: %s\n", dwarf_errmsg(error.error));
             return ERR_FATAL;
     }
 
-    if (dwarf_get_offset_size(elf_info->dbg, &elf_info->dwarf_offset_size, &error.error) != DW_DLV_OK) {
+    if (elf_info->dbg &&
+        dwarf_get_offset_size(elf_info->dbg, &elf_info->dwarf_offset_size, &error.error) != DW_DLV_OK) {
         pr_error("Error getting offset size: %s\n", dwarf_errmsg(error.error));
         return ERR_FATAL;
     }
@@ -2793,7 +2796,7 @@ static int adjust_elf(ElfInfo *info, AdjInfo *adj_info) {
     if (adjust_relr(info, adj_info))
         return -1;
 
-    if (adj_info->adjust_debug) {
+    if (adj_info->adjust_debug && info->dbg) {
         if (adjust_dwarf_info(info, adj_info))
             return -1;
 
