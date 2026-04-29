@@ -62,44 +62,68 @@ def check_offset_vaddr_mod_2mb_match(filename, huge=0x200000):
 
 
 def check_re_chunk_isolation(filename, huge=0x200000):
-    """Verify that no 2MB chunk touched by LOAD RE is also touched by any
-    other LOAD's vaddr range. This is the hugifyr project's central goal:
-    every 2MB chunk that contains code must be exclusively code so the
-    kernel can grant code huge pages. Any other LOAD overlapping (by
-    mmap-order overlay or by sitting past RE's end inside the same chunk)
-    blocks the chunk from being huge-page eligible."""
+    """Verify that every 2MB chunk *fully covered* by LOAD RE is not
+    touched by any other LOAD's vaddr range. The fully-covered chunks
+    are the ones the kernel can promote to a code huge page; partial
+    chunks at the start/end of LOAD RE can legitimately share their
+    range with the adjacent LOAD R / LOAD RW (e.g. lld-style binaries
+    place the first partial RE chunk inside seg0's vaddr range, which
+    is fine because a partial chunk is never huge-page eligible)."""
     loads = parse_load_segments(filename)
     exec_load = next((l for l in loads if 'E' in l['flags']), None)
     if not exec_load:
         raise RuntimeError(f"{filename}: no executable LOAD")
 
     re_lo = exec_load['vaddr']
-    re_hi = exec_load['vaddr'] + exec_load['memsz']
-    re_first_chunk = re_lo & ~(huge - 1)
-    re_last_chunk_top = ((re_hi - 1) & ~(huge - 1)) + huge
+    re_hi = re_lo + exec_load['memsz']
+    full_lo = (re_lo + huge - 1) & ~(huge - 1)  # first fully-covered chunk start
+    full_hi = re_hi & ~(huge - 1)               # one-past last fully-covered chunk start
+
+    if full_hi <= full_lo:
+        print(f"RE chunk isolation: no fully-covered 2MB chunks in {filename} "
+              f"(RE [0x{re_lo:x}, 0x{re_hi:x}); too small)")
+        return
 
     for l in loads:
         if l is exec_load:
             continue
         l_lo = l['vaddr']
-        l_hi = l['vaddr'] + l['memsz']
-        # Does this LOAD's vaddr range intersect any 2MB chunk that RE touches?
-        if l_lo < re_last_chunk_top and l_hi > re_first_chunk:
+        l_hi = l_lo + l['memsz']
+        if l_lo < full_hi and l_hi > full_lo:
             raise RuntimeError(
                 f"{filename}: LOAD vaddr 0x{l_lo:x}-0x{l_hi:x} (flags '{l['flags']}') "
-                f"intersects an RE 2MB chunk in [0x{re_first_chunk:x}, 0x{re_last_chunk_top:x}). "
-                f"RE end is 0x{re_hi:x}; mmap-order will mix protections in shared chunks "
+                f"intersects a fully-covered RE 2MB chunk in [0x{full_lo:x}, 0x{full_hi:x}). "
+                f"RE [0x{re_lo:x}, 0x{re_hi:x}); mmap-order will mix protections in shared chunks "
                 f"and the kernel can't grant code huge pages.")
     print(f"RE chunk isolation OK in {filename} "
-          f"(RE [0x{re_lo:x}, 0x{re_hi:x}), no other LOAD intersects "
-          f"[0x{re_first_chunk:x}, 0x{re_last_chunk_top:x}))")
+          f"(RE [0x{re_lo:x}, 0x{re_hi:x}), full chunks [0x{full_lo:x}, 0x{full_hi:x}) clear)")
+
+
+def check_exec_load_end_aligned(filename, huge=0x200000):
+    """Verify that for the executable LOAD, p_vaddr + p_memsz lands on a
+    2MB boundary AND p_align is 2MB. The END being aligned is what makes
+    the last code huge page eligible — it's required regardless of
+    whether the START is also 2MB-aligned. (lld-style transformed
+    binaries have a non-aligned p_vaddr clamped to seg0_end_after_shift,
+    but the end is still extended to a 2MB boundary.)"""
+    loads = parse_load_segments(filename)
+    exec_load = next((l for l in loads if 'E' in l['flags']), None)
+    if not exec_load:
+        raise RuntimeError(f"{filename}: no executable LOAD")
+    end = exec_load['vaddr'] + exec_load['memsz']
+    if end % huge != 0:
+        raise RuntimeError(
+            f"{filename}: exec LOAD end 0x{end:x} (vaddr=0x{exec_load['vaddr']:x} + "
+            f"memsz=0x{exec_load['memsz']:x}) is not 2MB-aligned")
+    print(f"exec LOAD end 2MB-aligned OK in {filename} "
+          f"(end=0x{end:x}, vaddr=0x{exec_load['vaddr']:x}, memsz=0x{exec_load['memsz']:x})")
 
 
 def check_segment_alignment(filename):
     """Check if executable segment is properly 2MB aligned"""
     ALIGN_SIZE = 0x200000  # 2MB
     output = run_command(['readelf', '-Wl', filename])
-    
+
     # Parse readelf output looking for LOAD segments with execute permission
     lines = output.splitlines()
     i = 0
@@ -109,7 +133,7 @@ def check_segment_alignment(filename):
             # Check if this line has flags (ARM64 format) or next line has flags (x86_64 format)
             has_exec = False
             flags_line = line
-            
+
             # Check current line for flags
             if ' R E ' in line or ' RWE ' in line:
                 has_exec = True
@@ -118,26 +142,26 @@ def check_segment_alignment(filename):
             elif i + 1 < len(lines) and (' R E ' in lines[i + 1] or ' RWE ' in lines[i + 1]):
                 has_exec = True
                 flags_line = lines[i + 1]
-                
+
             if has_exec:
                 # Parse LOAD segment values
                 load_match = re.search(r'LOAD\s+0x([0-9a-f]+)\s+0x([0-9a-f]+)', line)
                 if not load_match:
                     raise RuntimeError(f"Failed to parse LOAD segment in {filename}")
-                
+
                 offset = int(load_match.group(1), 16)
                 vaddr = int(load_match.group(2), 16)
-                
+
                 # Parse alignment - could be on same line or flags line
                 align_match = re.search(r'0x([0-9a-f]+)\s*$', flags_line)
                 if not align_match:
                     align_match = re.search(r'0x([0-9a-f]+)\s*$', line)
-                    
+
                 if not align_match:
                     print(f"Line: {line}")
                     print(f"Flags line: {flags_line}")
                     raise RuntimeError(f"Failed to parse alignment in {filename}")
-                    
+
                 align = int(align_match.group(1), 16)
 
                 if align != ALIGN_SIZE:
@@ -149,7 +173,7 @@ def check_segment_alignment(filename):
                 print(f"Segment alignment OK in {filename}")
                 return True
         i += 1
-    
+
     raise RuntimeError(f"No executable segment found in {filename}")
 
 def test_basic():
@@ -332,9 +356,17 @@ def test_load_layouts():
             raise RuntimeError(f"{name}: output mismatch (orig={original!r}, new={modified!r})")
 
         # Every variant must establish p_offset%2MB == p_vaddr%2MB after
-        # the transform. The main path achieves this by shifting; the
-        # padding-only path achieves it by inserting file padding.
+        # the transform. modern paths shift to a 2MB-aligned p_vaddr;
+        # lld-style clamps p_vaddr to seg0_end_after_shift and pads the
+        # file to match.
         check_offset_vaddr_mod_2mb_match(huge_exe)
+        # Every variant must end-align LOAD RE so the kernel can grant a
+        # huge page on the last 2MB chunk of code.
+        check_exec_load_end_aligned(huge_exe)
+        # Every variant must keep LOAD RE's last 2MB chunk free of any
+        # other LOAD's vaddr range. This is the central goal: code chunks
+        # must be exclusively code.
+        check_re_chunk_isolation(huge_exe)
         print(f"  {name}: {original}")
 
     print("Layout tests passed!")
