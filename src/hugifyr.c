@@ -130,6 +130,11 @@ typedef struct {
 } ElfInfo;
 
 typedef struct {
+    GElf_Addr old_lo;   // inclusive
+    GElf_Addr old_hi;   // exclusive
+} AddrRange;
+
+typedef struct {
     GElf_Addr old_exec_vaddr;
     GElf_Addr vaddr_delta;
     GElf_Off old_exec_offset;
@@ -138,6 +143,18 @@ typedef struct {
     bool adjust_offsets;
     bool sections_adjusted;
     bool adjust_debug;
+
+    // lld-style support: vaddr ranges in seg0 that aren't in the
+    // relocatable_section_types whitelist. They sit below old_exec_vaddr but
+    // are RIP-referenced from .text (.rodata, .eh_frame*, .gcc_except_table),
+    // so they must shift by vaddr_delta along with the rest of the binary.
+    // Empty (n_movable_seg0 == 0) for non-lld-style binaries; in that case
+    // calc_adjusted_addr falls through to the legacy "shift if addr >=
+    // old_exec_vaddr" logic.
+    AddrRange *movable_seg0_ranges;
+    size_t     n_movable_seg0;
+    GElf_Addr  seg0_end_after_shift; // post-shift highest end of any seg0 section
+    GElf_Addr  exec_p_vaddr_clamped; // LOAD RE's final p_vaddr (max(round_down, seg0_end))
 } AdjInfo;
 
 typedef struct {
@@ -205,6 +222,10 @@ static void cleanup_free_p_uint64(uint64_t **ptr) {
 }
 
 static void cleanup_free_uchar(unsigned char **ptr) {
+    cleanup_free((void **)ptr);
+}
+
+static void cleanup_free_addrrange(AddrRange **ptr) {
     cleanup_free((void **)ptr);
 }
 
@@ -408,9 +429,25 @@ static void write_address(void *p, uint64_t value, uint8_t address_size) {
     *(uint32_t *)p = value;
 }
 
+static bool addr_in_movable_seg0(AdjInfo *adj_info, GElf_Addr addr) {
+    for (size_t i = 0; i < adj_info->n_movable_seg0; i++) {
+        if (addr >= adj_info->movable_seg0_ranges[i].old_lo &&
+            addr <  adj_info->movable_seg0_ranges[i].old_hi) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static GElf_Addr calc_adjusted_addr(AdjInfo *adj_info, GElf_Addr addr)
 {
     if (addr >= adj_info->old_exec_vaddr) {
+        return addr + adj_info->vaddr_delta;
+    }
+    // lld-style: addresses in movable seg0 sections shift by the same delta
+    // (relocation addends, symbol values, dynamic-section pointers, DWARF
+    // references that target .rodata / .eh_frame* etc.).
+    if (addr_in_movable_seg0(adj_info, addr)) {
         return addr + adj_info->vaddr_delta;
     }
     return addr;
@@ -1385,7 +1422,23 @@ static void adjust_program_headers(ElfInfo *info, AdjInfo *adj_info) {
         if ( i == (size_t)info->first_load_index) {
             phdr->p_align = HUGE_PAGE_SIZE;
         }
- 
+
+        // lld-style: seg0 LOAD covers movable sections that shift forward.
+        // Extend its filesz/memsz to cover the post-shift end. Don't change
+        // its p_vaddr/p_offset (still 0).
+        if (i == (size_t)info->first_load_index &&
+            info->first_load_index != info->exec_index &&
+            adj_info->n_movable_seg0 > 0) {
+            GElf_Addr new_end = adj_info->seg0_end_after_shift;
+            if (new_end > phdr->p_vaddr + phdr->p_memsz) {
+                GElf_Xword new_size = new_end - phdr->p_vaddr;
+                phdr->p_memsz = new_size;
+                if (adj_info->adjust_offsets) {
+                    phdr->p_filesz = new_size;
+                }
+            }
+        }
+
         if (phdr->p_vaddr >= (size_t)adj_info->old_exec_vaddr) {
             uint64_t old_end_addr = phdr->p_vaddr + phdr->p_memsz;
 
@@ -1396,18 +1449,29 @@ static void adjust_program_headers(ElfInfo *info, AdjInfo *adj_info) {
             if (i == (size_t)info->exec_index) {
                 uint64_t old_end_offset_in_page = old_end_addr % PAGE_SIZE;
                 uint64_t offset_in_page = phdr->p_vaddr % PAGE_SIZE;
-                uint64_t memsz = round_up(phdr->p_memsz, HUGE_PAGE_SIZE) - 
-                                  offset_in_page - 
+                uint64_t memsz = round_up(phdr->p_memsz, HUGE_PAGE_SIZE) -
+                                  offset_in_page -
                                   (PAGE_SIZE - old_end_offset_in_page);
 
-                // calculate the 
+                // calculate the
                 phdr->p_memsz = memsz;
                 if (adj_info->adjust_offsets) {
                     phdr->p_filesz = phdr->p_memsz;
                     phdr->p_align = HUGE_PAGE_SIZE;
                 }
-            } 
+            }
 
+       } else if (addr_in_movable_seg0(adj_info, phdr->p_vaddr)) {
+            // lld-style: phdr (e.g. PT_GNU_EH_FRAME) targets a section
+            // that's been remapped into the new vaddr range. Shift in
+            // lockstep. seg0 has p_vaddr == p_offset, so the file delta
+            // matches vaddr_delta.
+            phdr->p_vaddr += adj_info->vaddr_delta;
+            phdr->p_paddr += adj_info->vaddr_delta;
+            if (adj_info->adjust_offsets) {
+                phdr->p_offset += adj_info->vaddr_delta;
+            }
+            continue;
        }
 
         if (adj_info->adjust_offsets) {
@@ -1416,8 +1480,21 @@ static void adjust_program_headers(ElfInfo *info, AdjInfo *adj_info) {
             // that is then added at the beginning of the executable segment.
             if (phdr->p_offset == adj_info->old_exec_offset) {
                 phdr->p_offset += adj_info->segment_offset_delta;
-                phdr->p_vaddr = round_down(phdr->p_vaddr, HUGE_PAGE_SIZE);
-                phdr->p_paddr = round_down(phdr->p_paddr, HUGE_PAGE_SIZE);
+                // adj_info->exec_p_vaddr_clamped == max(round_down(p_vaddr,
+                // 2MB), seg0_end_after_shift). For non-lld binaries this
+                // equals round_down (a no-op, since new_exec_sec_vaddr was
+                // chosen so the LOAD RE rounds down cleanly). For lld-style
+                // it pushes LOAD RE's start up to seg0_end_after_shift so
+                // seg0 LOAD R and LOAD RE don't overlap in vaddr space.
+                GElf_Addr rounded = round_down(phdr->p_vaddr, HUGE_PAGE_SIZE);
+                GElf_Addr new_pvaddr = adj_info->exec_p_vaddr_clamped;
+                GElf_Xword shrink = new_pvaddr - rounded;
+                phdr->p_vaddr = new_pvaddr;
+                phdr->p_paddr = new_pvaddr;
+                if (shrink > 0 && i == (size_t)info->exec_index) {
+                    if (phdr->p_memsz > shrink) phdr->p_memsz -= shrink;
+                    if (phdr->p_filesz > shrink) phdr->p_filesz -= shrink;
+                }
             } else if (phdr->p_offset > adj_info->old_exec_offset) {
                 // Note that section_offset_delta is also for next sections
                 phdr->p_offset += adj_info->section_offset_delta;
@@ -1443,6 +1520,8 @@ static void adjust_section_headers(ElfInfo *info, AdjInfo *adj_info) {
         struct elf_section *sec = &info->sections[i];
         uint64_t old_addr = sec->shdr.sh_addr;
         uint64_t new_addr = calc_adjusted_addr(adj_info, old_addr);
+        bool is_movable_seg0 = old_addr < adj_info->old_exec_vaddr &&
+                               addr_in_movable_seg0(adj_info, old_addr);
 
         if (old_addr != new_addr) {
             n_updated++;
@@ -1450,8 +1529,15 @@ static void adjust_section_headers(ElfInfo *info, AdjInfo *adj_info) {
             sec->shdr.sh_addr = new_addr;
         }
 
-        if (adj_info->adjust_offsets && sec->shdr.sh_offset >= adj_info->old_exec_offset) {
-            sec->shdr.sh_offset += adj_info->section_offset_delta;
+        if (adj_info->adjust_offsets) {
+            if (sec->shdr.sh_offset >= adj_info->old_exec_offset) {
+                sec->shdr.sh_offset += adj_info->section_offset_delta;
+            } else if (is_movable_seg0) {
+                // lld-style: this section sits in seg0 (file offset below
+                // exec) but shifts forward in vaddr. seg0 has p_vaddr ==
+                // p_offset == 0, so its file delta equals vaddr_delta.
+                sec->shdr.sh_offset += adj_info->vaddr_delta;
+            }
         }
     }
     pr_info("Adjusted %zu section headers\n", n_updated);
@@ -1465,7 +1551,7 @@ static void adjust_section_headers(ElfInfo *info, AdjInfo *adj_info) {
     if (adj_info->adjust_offsets) {
         if (info->ehdr.e_shoff > adj_info->old_exec_offset) {
             info->ehdr.e_shoff = round_up(info->ehdr.e_shoff + adj_info->section_offset_delta, 8);
-        } 
+        }
     }
 }
 
@@ -2686,40 +2772,53 @@ static int pad_segment_start(ElfInfo *info, AdjInfo *adj_info) {
     }
 
     GElf_Phdr *exec_phdr = &info->phdrs[info->exec_index];
-    
-    // Find the first section in the executable segment
-    struct elf_section *first_sec = NULL;
-    GElf_Addr lowest_addr = UINT64_MAX;
-    
+
+    // Pad the gap between the last non-executable byte and the first
+    // executable section in LOAD RE. "Last non-executable byte" = max end
+    // of any non-SHF_EXECINSTR section in the segment, or the segment's
+    // p_vaddr if there are no such sections. This gives:
+    //   - modern path (LOAD RE has only code): pad [p_vaddr, .text). Zero
+    //     bytes when p_vaddr is 2MB-aligned and .text starts there.
+    //   - 2-LOAD R+E first / "combined": LOAD RE holds metadata (.interp,
+    //     .note, .dynsym, ...) at low vaddrs; the gap from last metadata
+    //     to first code is small or zero; we don't clobber metadata or
+    //     ELF/PHDR which sit in the same range.
+    //   - lld-style: seg0 movable sections live in seg0 LOAD R; LOAD RE
+    //     starts at seg0_end_after_shift. We pad [LOAD_RE.p_vaddr,
+    //     .text) — typically a sub-page sliver.
+    GElf_Addr seg_lo = exec_phdr->p_vaddr;
+    GElf_Addr seg_hi = exec_phdr->p_vaddr + exec_phdr->p_memsz;
+    GElf_Addr first_exec_addr = UINT64_MAX;
+    GElf_Addr non_exec_end = seg_lo;
+
     for (size_t i = 0; i < info->shnum; i++) {
         struct elf_section *sec = &info->sections[i];
-        
-        // Check if section is in this segment
-        if (sec->shdr.sh_addr >= exec_phdr->p_vaddr && 
-            sec->shdr.sh_addr < exec_phdr->p_vaddr + exec_phdr->p_memsz) {
-            
-            if (sec->shdr.sh_addr < lowest_addr) {
-                first_sec = sec;
-                lowest_addr = sec->shdr.sh_addr;
+        if (sec->shdr.sh_addr < seg_lo || sec->shdr.sh_addr >= seg_hi)
+            continue;
+        if (sec->shdr.sh_flags & SHF_EXECINSTR) {
+            if (sec->shdr.sh_addr < first_exec_addr) {
+                first_exec_addr = sec->shdr.sh_addr;
+            }
+        } else {
+            GElf_Addr end = sec->shdr.sh_addr + sec->shdr.sh_size;
+            if (end > non_exec_end) {
+                non_exec_end = end;
             }
         }
     }
 
-    if (!first_sec) {
-        pr_error("Could not find first section in executable segment\n");
+    if (first_exec_addr == UINT64_MAX) {
+        pr_error("Could not find first executable section in executable segment\n");
         return -1;
     }
 
-    // Calculate padding needed between segment start and first section
-    GElf_Addr segment_start_addr = round_up(exec_phdr->p_vaddr, HUGE_PAGE_SIZE);
-    size_t padding_size = first_sec->shdr.sh_addr - segment_start_addr;
-    
-    if (padding_size == 0) {
-        return 0;  // No padding needed
+    if (first_exec_addr <= non_exec_end) {
+        return 0;  // metadata abuts code — nothing to pad
     }
 
-    // Calculate file offset where padding should go
-    GElf_Off padding_offset = exec_phdr->p_offset + (segment_start_addr - exec_phdr->p_vaddr);
+    GElf_Addr pad_start_addr = non_exec_end;
+    size_t padding_size = first_exec_addr - pad_start_addr;
+    GElf_Off padding_offset = exec_phdr->p_offset + (pad_start_addr - exec_phdr->p_vaddr);
 
     // Create a buffer for the int3 instructions
     __attribute__((cleanup(cleanup_free))) void *padding = malloc(padding_size);
@@ -2931,13 +3030,62 @@ static int handle_fallback_hugepage_alignment(ElfInfo *info) {
     return ERR_SUCCESS;
 }
 
+// Returns 1 if any section in the first read-only LOAD ("seg0") is
+// SHF_ALLOC, not SHT_NOBITS, sits at vaddr below the first PT_X LOAD's
+// p_vaddr, AND is NOT in the relocatable_section_types whitelist. The
+// whitelist catches metadata that's only consumed by ld.so (.dynsym,
+// .gnu.hash, .rela.*, .dynamic, .interp, .note.*, ...). Anything else
+// in seg0 — typically .rodata, .eh_frame, .eh_frame_hdr, .gcc_except_table
+// — is RIP-referenced from .text, making the binary "lld-style" and
+// unsafe for the main shifting path.
+static int seg0_has_movable_sections(ElfInfo *info) {
+    GElf_Addr exec_vaddr = 0;
+    bool found = false;
+    for (size_t i = 0; i < info->phnum; i++) {
+        if (info->phdrs[i].p_type == PT_LOAD &&
+            (info->phdrs[i].p_flags & PF_X)) {
+            exec_vaddr = info->phdrs[i].p_vaddr;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return 0;
+    }
+
+    for (size_t i = 0; i < info->shnum; i++) {
+        struct elf_section *sec = &info->sections[i];
+        if (sec->shdr.sh_addr == 0 || sec->shdr.sh_addr >= exec_vaddr) {
+            continue;
+        }
+        if ((sec->shdr.sh_flags & SHF_ALLOC) == 0) continue;
+        if (sec->shdr.sh_type == SHT_NOBITS) continue;
+
+        bool whitelisted = false;
+        for (size_t j = 0; j < array_size(relocatable_section_types); j++) {
+            if (sec->shdr.sh_type == relocatable_section_types[j].type &&
+                (relocatable_section_types[j].name == NULL ||
+                 strcmp(sec->name, relocatable_section_types[j].name) == 0)) {
+                whitelisted = true;
+                break;
+            }
+        }
+        if (!whitelisted) {
+            pr_debug("seg0 contains non-whitelisted section '%s' (type=%u, addr=0x%lx) — lld-style\n",
+                     sec->name, sec->shdr.sh_type, sec->shdr.sh_addr);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int process_elf(const char *filename, uint32_t flags) {
     __attribute__((cleanup(cleanup_free_elf_info))) ElfInfo *elf_info = init_elf(filename);
 
     if (elf_info == NULL) {
         return ERR_FATAL;
     }
-    
+
     if (read_elf(elf_info) != 0) {
         pr_error("Failed to read ELF file\n");
         return ERR_FATAL;
@@ -3010,12 +3158,95 @@ static int process_elf(const char *filename, uint32_t flags) {
     uint64_t new_exec_sec_vaddr = round_down(new_p_vaddr_end - old_aligned_p_memsz, exec_phdr.p_align);
     uint64_t vaddr_delta = new_exec_sec_vaddr - exec_phdr.p_vaddr;
 
-    uint64_t segment_offset_delta = round_up_delta(exec_phdr.p_offset, HUGE_PAGE_SIZE);
-    uint64_t section_offset_delta = segment_offset_delta + (new_exec_sec_vaddr % HUGE_PAGE_SIZE);
+    // lld-style PIE detection: seg0 carries .rodata / .eh_frame* /
+    // .gcc_except_table that are RIP-referenced from .text. We can't leave
+    // them at their original vaddrs (the shift would break the RIP-relative
+    // LEAs), so collect their ranges here so calc_adjusted_addr can shift
+    // them by the same vaddr_delta as everything at-or-after the exec
+    // segment. Whitelisted seg0 metadata (.dynsym, .gnu.hash, .rela.*, ...)
+    // stays put. seg0_end_after_shift is the post-shift highest end of any
+    // seg0 section — used as the lower clamp on LOAD RE's p_vaddr so seg0
+    // LOAD R and LOAD RE never overlap in vaddr space.
+    AddrRange *movable_seg0_ranges __attribute__((cleanup(cleanup_free_addrrange))) = NULL;
+    size_t n_movable_seg0 = 0;
+    GElf_Addr seg0_end_after_shift = 0;
+
+    if (seg0_has_movable_sections(elf_info)) {
+        movable_seg0_ranges = malloc(elf_info->shnum * sizeof(*movable_seg0_ranges));
+        if (movable_seg0_ranges == NULL) {
+            pr_error("Failed to allocate movable seg0 ranges\n");
+            return ERR_FATAL;
+        }
+
+        for (size_t i = 0; i < elf_info->shnum; i++) {
+            struct elf_section *sec = &elf_info->sections[i];
+            if (sec->shdr.sh_addr == 0 || sec->shdr.sh_addr >= exec_phdr.p_vaddr) continue;
+            if ((sec->shdr.sh_flags & SHF_ALLOC) == 0) continue;
+            if (sec->shdr.sh_type == SHT_NOBITS) continue;
+
+            bool whitelisted = false;
+            for (size_t j = 0; j < array_size(relocatable_section_types); j++) {
+                if (sec->shdr.sh_type == relocatable_section_types[j].type &&
+                    (relocatable_section_types[j].name == NULL ||
+                     strcmp(sec->name, relocatable_section_types[j].name) == 0)) {
+                    whitelisted = true;
+                    break;
+                }
+            }
+
+            GElf_Addr sec_end = sec->shdr.sh_addr + sec->shdr.sh_size;
+            GElf_Addr post_end = whitelisted ? sec_end : sec_end + vaddr_delta;
+            if (post_end > seg0_end_after_shift) {
+                seg0_end_after_shift = post_end;
+            }
+            if (!whitelisted) {
+                movable_seg0_ranges[n_movable_seg0].old_lo = sec->shdr.sh_addr;
+                movable_seg0_ranges[n_movable_seg0].old_hi = sec_end;
+                n_movable_seg0++;
+                pr_debug("  movable seg0: '%s' [0x%lx, 0x%lx) -> [0x%lx, 0x%lx)\n",
+                         sec->name, (uint64_t)sec->shdr.sh_addr, (uint64_t)sec_end,
+                         (uint64_t)(sec->shdr.sh_addr + vaddr_delta),
+                         (uint64_t)(sec_end + vaddr_delta));
+            }
+        }
+        pr_info("lld-style seg0: %zu movable section(s); seg0_end_after_shift=0x%lx\n",
+                n_movable_seg0, (uint64_t)seg0_end_after_shift);
+    }
+
+    // Compute the LOAD RE p_vaddr that adjust_program_headers will end up
+    // setting (max(round_down(new_exec_sec_vaddr, 2MB), seg0_end_after_shift)).
+    // For modern paths this equals round_down(new_exec_sec_vaddr, 2MB);
+    // for lld-style with seg0_end_after_shift > round_down it equals
+    // seg0_end_after_shift. section_offset_delta must be derived from this
+    // clamped p_vaddr so that for every section in LOAD RE,
+    //   sh_offset_new - sh_addr_new == p_offset_new - p_vaddr_clamped.
+    // Without the clamp factored in, .text's sh_offset would point to a
+    // file location outside LOAD RE's file region, and the kernel would
+    // load garbage at .text's vaddr.
+    GElf_Addr exec_p_vaddr_round_down = round_down(new_exec_sec_vaddr, HUGE_PAGE_SIZE);
+    GElf_Addr exec_p_vaddr_clamped = exec_p_vaddr_round_down > seg0_end_after_shift
+                                   ? exec_p_vaddr_round_down
+                                   : seg0_end_after_shift;
+    // segment_offset_delta brings p_offset up to a place where
+    //   (a) it doesn't overlap the extended seg0 LOAD R file region, and
+    //   (b) p_offset_new % 2MB == p_vaddr_clamped % 2MB (kernel constraint
+    //       for placing LOAD RE on a 2MB-aligned VMA).
+    // For lld-style we extended seg0 LOAD R's filesz to exec_p_vaddr_clamped
+    // (since seg0 has p_offset == p_vaddr == 0); LOAD RE's file region must
+    // start at exec_p_vaddr_clamped, which automatically gives us the
+    // matching modulo. For modern paths where seg0 wasn't extended, the
+    // existing round-up-to-2MB formula already aligns things.
+    uint64_t segment_offset_delta;
+    if (n_movable_seg0 > 0) {
+        segment_offset_delta = exec_p_vaddr_clamped - exec_phdr.p_offset;
+    } else {
+        segment_offset_delta = round_up_delta(exec_phdr.p_offset, HUGE_PAGE_SIZE);
+    }
+    uint64_t section_offset_delta = segment_offset_delta + (new_exec_sec_vaddr - exec_p_vaddr_clamped);
 
     pr_info("Original vaddr: 0x%lx, size: 0x%lx\n", exec_phdr.p_vaddr, exec_phdr.p_memsz);
     pr_info("New vaddr: 0x%lx, new size: 0x%lx\n", new_exec_sec_vaddr, huge_aligned_size);
-    pr_info("vaddr delta: 0x%lx\n", vaddr_delta);
+    pr_info("vaddr delta: 0x%lx, exec p_vaddr clamped: 0x%lx\n", vaddr_delta, (uint64_t)exec_p_vaddr_clamped);
     if (flags & FLAG_FILE_PADDING) {
         pr_info("Segment offset delta: 0x%lx, section offset delta: 0x%lx\n", segment_offset_delta, section_offset_delta);
         pr_info("New offset: 0x%lx\n", new_exec_p_offset);
@@ -3029,6 +3260,10 @@ static int process_elf(const char *filename, uint32_t flags) {
         .section_offset_delta = section_offset_delta,
         .adjust_offsets = flags & FLAG_FILE_PADDING,
         .adjust_debug = flags & FLAG_DEBUG_UPDATE,
+        .movable_seg0_ranges = movable_seg0_ranges,
+        .n_movable_seg0 = n_movable_seg0,
+        .seg0_end_after_shift = seg0_end_after_shift,
+        .exec_p_vaddr_clamped = exec_p_vaddr_clamped,
     };
 
     // Adjust the ELF structure
