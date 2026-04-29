@@ -197,10 +197,41 @@ def test_tls_relocations():
     
     print("TLS relocation tests passed!")
 
+def test_stripped():
+    """Regression: hugifyr must work on binaries with no DWARF debug info.
+
+    Previously parse_elf called dwarf_get_offset_size unconditionally even when
+    dwarf_elf_init returned DW_DLV_NO_ENTRY, failing with DW_DLE_DBG_NULL on any
+    stripped binary (which is what virtually every distributed binary is).
+    """
+    print("\n=== Testing stripped binary (no DWARF) ===")
+
+    run_command(['gcc', '-pie', 'test1.c', '-o', 'test1_stripped.exe'])
+    run_command(['strip', '--strip-all', 'test1_stripped.exe'])
+
+    readelf_out = run_command(['readelf', '-S', 'test1_stripped.exe'])
+    if '.debug_info' in readelf_out:
+        raise RuntimeError("Test setup error: stripped binary still has .debug_info")
+
+    print("Running hugifyr on stripped binary...")
+    run_command(['../bin/hugifyr', 'test1_stripped.exe', 'test1_stripped_huge.exe'])
+    os.chmod('test1_stripped_huge.exe', 0o755)
+
+    original_output = run_command(['./test1_stripped.exe'])
+    modified_output = run_command(['./test1_stripped_huge.exe'])
+    if original_output != modified_output:
+        raise RuntimeError("Stripped binary output mismatch after hugifyr!")
+
+    check_segment_alignment('test1_stripped_huge.exe')
+    print("Stripped binary tests passed!")
+
 def main():
     # Run basic tests
     test_basic()
-    
+
+    # Regression: stripped binaries (no DWARF)
+    test_stripped()
+
     # Run TLS tests
     test_tls()
     
