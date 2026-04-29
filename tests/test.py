@@ -37,6 +37,30 @@ def parse_load_segments(filename):
     return loads
 
 
+def check_offset_vaddr_mod_2mb_match(filename, huge=0x200000):
+    """Verify that for the executable LOAD, p_offset and p_vaddr have the
+    same residue modulo 2MB. Without this property the kernel cannot place
+    the segment on a 2MB-aligned VMA backed by the file (THP / file-backed
+    huge pages need both vaddr and file offset 2MB-aligned in lockstep).
+    Linkers normally produce binaries where this isn't true (e.g. lld
+    leaves a 0x1000 vaddr/offset gap on the executable LOAD), so hugifyr's
+    transformation must establish it."""
+    loads = parse_load_segments(filename)
+    exec_load = next((l for l in loads if 'E' in l['flags']), None)
+    if not exec_load:
+        raise RuntimeError(f"{filename}: no executable LOAD")
+    o_mod = exec_load['offset'] % huge
+    v_mod = exec_load['vaddr']  % huge
+    if o_mod != v_mod:
+        raise RuntimeError(
+            f"{filename}: exec LOAD p_offset%2MB=0x{o_mod:x} != p_vaddr%2MB=0x{v_mod:x} "
+            f"(p_offset=0x{exec_load['offset']:x}, p_vaddr=0x{exec_load['vaddr']:x}). "
+            f"Kernel can't place on a 2MB-aligned file-backed VMA.")
+    print(f"offset%2MB == vaddr%2MB OK in {filename} "
+          f"(both 0x{v_mod:x}; p_offset=0x{exec_load['offset']:x}, "
+          f"p_vaddr=0x{exec_load['vaddr']:x})")
+
+
 def check_re_chunk_isolation(filename, huge=0x200000):
     """Verify that no 2MB chunk touched by LOAD RE is also touched by any
     other LOAD's vaddr range. This is the hugifyr project's central goal:
@@ -170,6 +194,11 @@ def test_basic():
     # start-aligning delta puts subsequent LOADs back into RE's last chunk.
     check_re_chunk_isolation('test1_huge.exe')
 
+    # Regression: p_offset and p_vaddr of the exec LOAD must agree
+    # modulo 2MB. The transformation should establish this property
+    # whether the input had it or not.
+    check_offset_vaddr_mod_2mb_match('test1_huge.exe')
+
     # Check debug info
     print("Checking debug info...")
     gdb_output = run_command(['gdb', '-batch', '-ex', 'file test1_huge.exe', 
@@ -264,26 +293,30 @@ def test_tls_relocations():
     print("TLS relocation tests passed!")
 
 def test_load_layouts():
-    """Regression: hugifyr must work across the LOAD-segment layouts the
-    main path supports today.
+    """Regression: hugifyr must work across the LOAD-segment layouts.
 
     1. default (modern ld -z separate-code): 4-LOAD with metadata-only first
-       R segment. .rodata sits in a separate (third) R LOAD.
+       R segment. .rodata sits in a separate (third) R LOAD. Goes through
+       the main shifting path (huge-page enablement).
     2. -z noseparate-code:                   2-LOAD with code+rodata combined
-       in the first R+E segment (Oracle JDK / libjvm.so shape).
-
-    The lld-style 4-LOAD layout (.rodata in the first R segment, see Sublime
-    Text / Discord / Slack / msedge) is NOT covered here because hugifyr's
-    main path doesn't handle it: shifting .text without also shifting the
-    rodata in seg0 breaks RIP-relative LEAs from code into rodata. Adding
-    that fix is a separate piece of work that has to preserve end-aligning
-    of the exec segment (see check_re_chunk_isolation)."""
+       in the first R+E segment (Oracle JDK / libjvm.so shape). Main path.
+    3. lld:                                  4-LOAD with .rodata + .eh_frame*
+       in the first R segment. .text RIP-references seg0 content, so the
+       main shifting path would crash this binary. Routes through the new
+       padding-only path that establishes
+       p_offset%2MB == p_vaddr%2MB for the exec LOAD without changing any
+       vaddrs. Output runs identically to the original."""
     print("\n=== Testing across LOAD-segment layouts ===")
 
     variants = [
         ('default',  ['gcc', '-pie', '-O2']),
         ('combined', ['gcc', '-pie', '-O2', '-Wl,-z,noseparate-code']),
     ]
+    if subprocess.run(['gcc', '-fuse-ld=lld', '-x', 'c', '-', '-o', '/dev/null'],
+                      input='int main(){}', capture_output=True, text=True).returncode == 0:
+        variants.append(('lld', ['gcc', '-pie', '-O2', '-fuse-ld=lld']))
+    else:
+        print("  (lld not available — skipping rodata-in-seg0 variant)")
 
     for name, cmd in variants:
         src_exe = f'test1_{name}.exe'
@@ -297,6 +330,11 @@ def test_load_layouts():
 
         if original != modified:
             raise RuntimeError(f"{name}: output mismatch (orig={original!r}, new={modified!r})")
+
+        # Every variant must establish p_offset%2MB == p_vaddr%2MB after
+        # the transform. The main path achieves this by shifting; the
+        # padding-only path achieves it by inserting file padding.
+        check_offset_vaddr_mod_2mb_match(huge_exe)
         print(f"  {name}: {original}")
 
     print("Layout tests passed!")

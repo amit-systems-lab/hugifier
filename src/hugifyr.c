@@ -2928,13 +2928,137 @@ static int handle_fallback_hugepage_alignment(ElfInfo *info) {
     return ERR_SUCCESS;
 }
 
+// Returns 1 if any section in the first read-only LOAD ("seg0") is
+// SHF_ALLOC, not SHT_NOBITS, sits at vaddr below the first PT_X LOAD's
+// p_vaddr, AND is NOT in the relocatable_section_types whitelist. The
+// whitelist catches metadata that's only consumed by ld.so (.dynsym,
+// .gnu.hash, .rela.*, .dynamic, .interp, .note.*, ...). Anything else
+// in seg0 — typically .rodata, .eh_frame, .eh_frame_hdr, .gcc_except_table
+// — is RIP-referenced from .text, making the binary "lld-style" and
+// unsafe for the main shifting path.
+static int seg0_has_movable_sections(ElfInfo *info) {
+    GElf_Addr exec_vaddr = 0;
+    bool found = false;
+    for (size_t i = 0; i < info->phnum; i++) {
+        if (info->phdrs[i].p_type == PT_LOAD &&
+            (info->phdrs[i].p_flags & PF_X)) {
+            exec_vaddr = info->phdrs[i].p_vaddr;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return 0;
+    }
+
+    for (size_t i = 0; i < info->shnum; i++) {
+        struct elf_section *sec = &info->sections[i];
+        if (sec->shdr.sh_addr == 0 || sec->shdr.sh_addr >= exec_vaddr) {
+            continue;
+        }
+        if ((sec->shdr.sh_flags & SHF_ALLOC) == 0) continue;
+        if (sec->shdr.sh_type == SHT_NOBITS) continue;
+
+        bool whitelisted = false;
+        for (size_t j = 0; j < array_size(relocatable_section_types); j++) {
+            if (sec->shdr.sh_type == relocatable_section_types[j].type &&
+                (relocatable_section_types[j].name == NULL ||
+                 strcmp(sec->name, relocatable_section_types[j].name) == 0)) {
+                whitelisted = true;
+                break;
+            }
+        }
+        if (!whitelisted) {
+            pr_debug("seg0 contains non-whitelisted section '%s' (type=%u, addr=0x%lx) — lld-style\n",
+                     sec->name, sec->shdr.sh_type, sec->shdr.sh_addr);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Padding-only transformation for lld-style PIE binaries. The main path
+// would shift .text without shifting the .rodata that lives in seg0,
+// breaking RIP-relative LEAs from code. As a first safe step, this
+// transform only fixes the file-side mod-2MB alignment of LOAD RE: it
+// inserts file padding before the exec segment so that
+// (p_offset_RE + delta) % 2MB == p_vaddr_RE % 2MB. It does NOT change any
+// virtual address, does NOT move any section, does NOT extend memsz, and
+// does NOT touch relocations / symbols / DWARF / build-id. The output
+// runs identically to the input. Establishing this property is the
+// precondition for a future stage that will move the seg0 RIP-referenced
+// sections and align RE to a 2MB boundary.
+static int pad_offset_to_match_vaddr(ElfInfo *info) {
+    ssize_t first_load_idx = -1;
+    ssize_t exec_idx = -1;
+    for (size_t i = 0; i < info->phnum; i++) {
+        if (info->phdrs[i].p_type != PT_LOAD) continue;
+        if (first_load_idx < 0) first_load_idx = i;
+        if ((info->phdrs[i].p_flags & PF_X) && exec_idx < 0) exec_idx = i;
+    }
+    if (first_load_idx < 0 || exec_idx < 0) {
+        pr_error("padding-only path: missing first or executable LOAD\n");
+        return ERR_FATAL;
+    }
+
+    GElf_Phdr *first_load = &info->phdrs[first_load_idx];
+    GElf_Phdr *exec_phdr = &info->phdrs[exec_idx];
+    GElf_Off old_exec_offset = exec_phdr->p_offset;
+    GElf_Addr exec_vaddr = exec_phdr->p_vaddr;
+
+    uint64_t v_mod = exec_vaddr % HUGE_PAGE_SIZE;
+    uint64_t o_mod = old_exec_offset % HUGE_PAGE_SIZE;
+    uint64_t delta = (v_mod + HUGE_PAGE_SIZE - o_mod) % HUGE_PAGE_SIZE;
+
+    pr_info("Padding-only path (lld-style): exec_vaddr=0x%lx exec_offset=0x%lx, delta=0x%lx\n",
+            exec_vaddr, old_exec_offset, delta);
+
+    // Always set p_align on the first LOAD so the kernel picks a 2MB-
+    // aligned load base. Harmless for the runtime; necessary precondition
+    // for future huge-page enablement.
+    first_load->p_align = HUGE_PAGE_SIZE;
+
+    if (delta == 0) {
+        pr_info("offset already aligns with vaddr modulo 2MB; only setting p_align\n");
+        return ERR_SUCCESS;
+    }
+
+    // Bump p_offset for every phdr at or after the original exec offset.
+    // PT_LOAD, PT_DYNAMIC, PT_GNU_RELRO, PT_GNU_EH_FRAME, PT_TLS, PT_NOTE
+    // — anything whose file location sits in or after the executable's
+    // file region must shift in lockstep.
+    for (size_t i = 0; i < info->phnum; i++) {
+        GElf_Phdr *p = &info->phdrs[i];
+        if (p->p_type != PT_NULL && p->p_offset >= old_exec_offset) {
+            p->p_offset += delta;
+        }
+    }
+
+    // Bump sh_offset for every section at or after the original exec
+    // offset and mark dirty so libelf rewrites the data at the new offset.
+    for (size_t i = 0; i < info->shnum; i++) {
+        struct elf_section *sec = &info->sections[i];
+        if (sec->shdr.sh_offset >= old_exec_offset && sec->shdr.sh_type != SHT_NULL) {
+            sec->shdr.sh_offset += delta;
+            mark_section_dirty(sec);
+        }
+    }
+
+    // Bump section header table offset if it lives past the exec offset.
+    if (info->ehdr.e_shoff >= old_exec_offset) {
+        info->ehdr.e_shoff += delta;
+    }
+
+    return ERR_SUCCESS;
+}
+
 static int process_elf(const char *filename, uint32_t flags) {
     __attribute__((cleanup(cleanup_free_elf_info))) ElfInfo *elf_info = init_elf(filename);
 
     if (elf_info == NULL) {
         return ERR_FATAL;
     }
-    
+
     if (read_elf(elf_info) != 0) {
         pr_error("Failed to read ELF file\n");
         return ERR_FATAL;
@@ -2945,6 +3069,23 @@ static int process_elf(const char *filename, uint32_t flags) {
     }
 
     init_sections_ordered_by_offset(elf_info);
+
+    // lld-style PIE detection: seg0 carries .rodata / .eh_frame* /
+    // .gcc_except_table that are RIP-referenced from code. The main
+    // shifting path would crash these binaries at runtime. Route them
+    // through a safer padding-only transform that only fixes file-side
+    // mod-2MB alignment without disturbing any vaddr. Huge-page
+    // enablement is left to a future stage.
+    if (elf_info->ehdr.e_type == ET_DYN && seg0_has_movable_sections(elf_info)) {
+        if (pad_offset_to_match_vaddr(elf_info) != 0) {
+            return ERR_FATAL;
+        }
+        if (write_elf(elf_info)) {
+            pr_error("Failed to write ELF file\n");
+            return ERR_FATAL;
+        }
+        return ERR_SUCCESS;
+    }
 
     if (elf_info->ehdr.e_type != ET_DYN) {
         pr_error("Input file is not position-independent code, trying fallback path\n");
