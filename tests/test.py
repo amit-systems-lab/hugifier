@@ -11,6 +11,66 @@ def run_command(cmd):
         raise RuntimeError(f"Command {cmd} failed: {result.stderr}")
     return result.stdout
 
+def parse_load_segments(filename):
+    """Parse LOAD program-header entries from readelf -lW output.
+    Returns a list of dicts with offset/vaddr/filesz/memsz/flags."""
+    output = run_command(['readelf', '-lW', filename])
+    loads = []
+    for line in output.splitlines():
+        s = line.strip()
+        if not s.startswith('LOAD'):
+            continue
+        parts = s.split()
+        # Format with R+E (flags split): LOAD off vaddr paddr filesz memsz R E align
+        # Format with R/RW/RWE:          LOAD off vaddr paddr filesz memsz Flg align
+        if len(parts) == 9:
+            flags = parts[6] + parts[7]
+        else:
+            flags = parts[6]
+        loads.append({
+            'offset': int(parts[1], 16),
+            'vaddr':  int(parts[2], 16),
+            'filesz': int(parts[4], 16),
+            'memsz':  int(parts[5], 16),
+            'flags':  flags,
+        })
+    return loads
+
+
+def check_re_chunk_isolation(filename, huge=0x200000):
+    """Verify that no 2MB chunk touched by LOAD RE is also touched by any
+    other LOAD's vaddr range. This is the hugifyr project's central goal:
+    every 2MB chunk that contains code must be exclusively code so the
+    kernel can grant code huge pages. Any other LOAD overlapping (by
+    mmap-order overlay or by sitting past RE's end inside the same chunk)
+    blocks the chunk from being huge-page eligible."""
+    loads = parse_load_segments(filename)
+    exec_load = next((l for l in loads if 'E' in l['flags']), None)
+    if not exec_load:
+        raise RuntimeError(f"{filename}: no executable LOAD")
+
+    re_lo = exec_load['vaddr']
+    re_hi = exec_load['vaddr'] + exec_load['memsz']
+    re_first_chunk = re_lo & ~(huge - 1)
+    re_last_chunk_top = ((re_hi - 1) & ~(huge - 1)) + huge
+
+    for l in loads:
+        if l is exec_load:
+            continue
+        l_lo = l['vaddr']
+        l_hi = l['vaddr'] + l['memsz']
+        # Does this LOAD's vaddr range intersect any 2MB chunk that RE touches?
+        if l_lo < re_last_chunk_top and l_hi > re_first_chunk:
+            raise RuntimeError(
+                f"{filename}: LOAD vaddr 0x{l_lo:x}-0x{l_hi:x} (flags '{l['flags']}') "
+                f"intersects an RE 2MB chunk in [0x{re_first_chunk:x}, 0x{re_last_chunk_top:x}). "
+                f"RE end is 0x{re_hi:x}; mmap-order will mix protections in shared chunks "
+                f"and the kernel can't grant code huge pages.")
+    print(f"RE chunk isolation OK in {filename} "
+          f"(RE [0x{re_lo:x}, 0x{re_hi:x}), no other LOAD intersects "
+          f"[0x{re_first_chunk:x}, 0x{re_last_chunk_top:x}))")
+
+
 def check_segment_alignment(filename):
     """Check if executable segment is properly 2MB aligned"""
     ALIGN_SIZE = 0x200000  # 2MB
@@ -103,6 +163,12 @@ def test_basic():
     # Check segment alignments
     check_segment_alignment('test1_huge.exe')
     check_segment_alignment('libtest1_huge.so')
+
+    # Regression: the 2MB chunk where RE ends must not be intersected by
+    # any subsequent LOAD's vaddr — that's what makes the last code huge
+    # page eligible. This is what end-aligning vaddr_delta gives us; a
+    # start-aligning delta puts subsequent LOADs back into RE's last chunk.
+    check_re_chunk_isolation('test1_huge.exe')
 
     # Check debug info
     print("Checking debug info...")
@@ -197,10 +263,51 @@ def test_tls_relocations():
     
     print("TLS relocation tests passed!")
 
+def test_load_layouts():
+    """Regression: hugifyr must work across the LOAD-segment layouts the
+    main path supports today.
+
+    1. default (modern ld -z separate-code): 4-LOAD with metadata-only first
+       R segment. .rodata sits in a separate (third) R LOAD.
+    2. -z noseparate-code:                   2-LOAD with code+rodata combined
+       in the first R+E segment (Oracle JDK / libjvm.so shape).
+
+    The lld-style 4-LOAD layout (.rodata in the first R segment, see Sublime
+    Text / Discord / Slack / msedge) is NOT covered here because hugifyr's
+    main path doesn't handle it: shifting .text without also shifting the
+    rodata in seg0 breaks RIP-relative LEAs from code into rodata. Adding
+    that fix is a separate piece of work that has to preserve end-aligning
+    of the exec segment (see check_re_chunk_isolation)."""
+    print("\n=== Testing across LOAD-segment layouts ===")
+
+    variants = [
+        ('default',  ['gcc', '-pie', '-O2']),
+        ('combined', ['gcc', '-pie', '-O2', '-Wl,-z,noseparate-code']),
+    ]
+
+    for name, cmd in variants:
+        src_exe = f'test1_{name}.exe'
+        huge_exe = f'test1_{name}_huge.exe'
+        run_command(cmd + ['test1.c', '-o', src_exe])
+
+        original = run_command([f'./{src_exe}']).strip()
+        run_command(['../bin/hugifyr', src_exe, huge_exe])
+        os.chmod(huge_exe, 0o755)
+        modified = run_command([f'./{huge_exe}']).strip()
+
+        if original != modified:
+            raise RuntimeError(f"{name}: output mismatch (orig={original!r}, new={modified!r})")
+        print(f"  {name}: {original}")
+
+    print("Layout tests passed!")
+
 def main():
     # Run basic tests
     test_basic()
-    
+
+    # Layout-coverage regression
+    test_load_layouts()
+
     # Run TLS tests
     test_tls()
     
