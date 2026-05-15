@@ -16,10 +16,11 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y gcc gdb binutils build-essential libelf-dev libdwarf-dev libzstd-dev elfutils xfsprogs vmtouch
+        sudo apt-get install -y gcc gdb binutils build-essential autoconf libelf-dev libdwarf-dev libzstd-dev elfutils xfsprogs vmtouch
 
     - name: Configure and build
       run: |
+        ./autogen.sh
         ./configure
         make
 
