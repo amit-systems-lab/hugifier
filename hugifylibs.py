@@ -312,7 +312,7 @@ def main():
     parser.add_argument("executable", help="Path to the executable")
     parser.add_argument("--output-dir", default="output", help="Output directory")
     parser.add_argument("--size-threshold", type=int, default=4, help="Size threshold in KB")
-    parser.add_argument("--processor", default="bin/hugifyr", help="Path to the hugifyr")
+    parser.add_argument("--processor", default="bin/hugifier", help="Path to the hugifier")
     parser.add_argument("--debug", action="store_true", help="Use debug symbols if available")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output")
     parser.add_argument("--temp-dir", help="Directory to keep combined files (after eu-unstrip)")

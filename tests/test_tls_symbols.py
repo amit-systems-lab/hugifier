@@ -32,7 +32,7 @@ def main():
     print("Testing TLS symbol preservation...")
     
     # Build the binaries first
-    print("Building hugifyr...")
+    print("Building hugifier...")
     run_command(['make', '-C', '..'])
     
     # Compile test program
@@ -45,9 +45,9 @@ def main():
     for name, value in sorted(orig_symbols.items()):
         print(f"  {name}: 0x{value}")
     
-    # Run hugifyr
-    print("\nRunning hugifyr...")
-    run_command(['../bin/hugifyr', 'libtls_test.so', 'libtls_test_huge.so'])
+    # Run hugifier
+    print("\nRunning hugifier...")
+    run_command(['../bin/hugifier', 'libtls_test.so', 'libtls_test_huge.so'])
     
     # Get modified TLS symbols
     print("\nModified TLS symbols:")

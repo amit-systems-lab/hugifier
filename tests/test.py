@@ -43,7 +43,7 @@ def check_offset_vaddr_mod_2mb_match(filename, huge=0x200000):
     the segment on a 2MB-aligned VMA backed by the file (THP / file-backed
     huge pages need both vaddr and file offset 2MB-aligned in lockstep).
     Linkers normally produce binaries where this isn't true (e.g. lld
-    leaves a 0x1000 vaddr/offset gap on the executable LOAD), so hugifyr's
+    leaves a 0x1000 vaddr/offset gap on the executable LOAD), so hugifier's
     transformation must establish it."""
     loads = parse_load_segments(filename)
     exec_load = next((l for l in loads if 'E' in l['flags']), None)
@@ -190,10 +190,10 @@ def test_basic():
     original_output = run_command(['./test1.exe'])
     print(f"Original output: {original_output.strip()}")
 
-    # Run hugifyr
-    print("Running hugifyr...")
-    run_command(['../bin/hugifyr', 'libtest1.so', 'libtest1_huge.so'])
-    run_command(['../bin/hugifyr', 'test1.exe', 'test1_huge.exe'])
+    # Run hugifier
+    print("Running hugifier...")
+    run_command(['../bin/hugifier', 'libtest1.so', 'libtest1_huge.so'])
+    run_command(['../bin/hugifier', 'test1.exe', 'test1_huge.exe'])
 
     # Make files executable
     os.chmod('test1_huge.exe', 0o755)
@@ -245,9 +245,9 @@ def test_tls():
     original_output = run_command(['./test_tls.exe'])
     print("Original TLS output captured")
     
-    # Run hugifyr on TLS executable
-    print("Running hugifyr on TLS executable...")
-    run_command(['../bin/hugifyr', 'test_tls.exe', 'test_tls_huge.exe'])
+    # Run hugifier on TLS executable
+    print("Running hugifier on TLS executable...")
+    run_command(['../bin/hugifier', 'test_tls.exe', 'test_tls_huge.exe'])
     
     # Make file executable
     os.chmod('test_tls_huge.exe', 0o755)
@@ -297,10 +297,10 @@ def test_tls_relocations():
     else:
         print("Warning: No TLS relocations found (platform may not generate them)")
     
-    # Run hugifyr
-    print("Running hugifyr on TLS binaries...")
-    run_command(['../bin/hugifyr', 'libtls_relocs.so', 'libtls_relocs_huge.so'])
-    run_command(['../bin/hugifyr', 'test_tls_relocs.exe', 'test_tls_relocs_huge.exe'])
+    # Run hugifier
+    print("Running hugifier on TLS binaries...")
+    run_command(['../bin/hugifier', 'libtls_relocs.so', 'libtls_relocs_huge.so'])
+    run_command(['../bin/hugifier', 'test_tls_relocs.exe', 'test_tls_relocs_huge.exe'])
     
     # Make executable
     os.chmod('test_tls_relocs_huge.exe', 0o755)
@@ -317,7 +317,7 @@ def test_tls_relocations():
     print("TLS relocation tests passed!")
 
 def test_load_layouts():
-    """Regression: hugifyr must work across the LOAD-segment layouts.
+    """Regression: hugifier must work across the LOAD-segment layouts.
 
     1. default (modern ld -z separate-code): 4-LOAD with metadata-only first
        R segment. .rodata sits in a separate (third) R LOAD. Goes through
@@ -348,7 +348,7 @@ def test_load_layouts():
         run_command(cmd + ['test1.c', '-o', src_exe])
 
         original = run_command([f'./{src_exe}']).strip()
-        run_command(['../bin/hugifyr', src_exe, huge_exe])
+        run_command(['../bin/hugifier', src_exe, huge_exe])
         os.chmod(huge_exe, 0o755)
         modified = run_command([f'./{huge_exe}']).strip()
 
@@ -373,7 +373,7 @@ def test_load_layouts():
 
 
 def test_stripped():
-    """Regression: hugifyr must work on binaries with no DWARF debug info.
+    """Regression: hugifier must work on binaries with no DWARF debug info.
 
     Previously parse_elf called dwarf_get_offset_size unconditionally even when
     dwarf_elf_init returned DW_DLV_NO_ENTRY, failing with DW_DLE_DBG_NULL on any
@@ -388,14 +388,14 @@ def test_stripped():
     if '.debug_info' in readelf_out:
         raise RuntimeError("Test setup error: stripped binary still has .debug_info")
 
-    print("Running hugifyr on stripped binary...")
-    run_command(['../bin/hugifyr', 'test1_stripped.exe', 'test1_stripped_huge.exe'])
+    print("Running hugifier on stripped binary...")
+    run_command(['../bin/hugifier', 'test1_stripped.exe', 'test1_stripped_huge.exe'])
     os.chmod('test1_stripped_huge.exe', 0o755)
 
     original_output = run_command(['./test1_stripped.exe'])
     modified_output = run_command(['./test1_stripped_huge.exe'])
     if original_output != modified_output:
-        raise RuntimeError("Stripped binary output mismatch after hugifyr!")
+        raise RuntimeError("Stripped binary output mismatch after hugifier!")
 
     check_segment_alignment('test1_stripped_huge.exe')
     print("Stripped binary tests passed!")

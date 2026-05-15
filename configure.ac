@@ -1,5 +1,5 @@
-AC_INIT([hugifyr], [1.0], [])
-AC_CONFIG_SRCDIR([src/hugifyr.c])
+AC_INIT([hugifier], [1.0], [])
+AC_CONFIG_SRCDIR([src/hugifier.c])
 AC_CONFIG_HEADERS([config.h])
 
 # Check for C compiler (prefer GCC)

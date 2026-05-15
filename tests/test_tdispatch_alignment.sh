@@ -23,7 +23,7 @@ else
 fi
 
 # Build the project if not already built
-if [ ! -f "bin/hugifyr" ] || [ ! -f "bin/tdispatch" ]; then
+if [ ! -f "bin/hugifier" ] || [ ! -f "bin/tdispatch" ]; then
     echo "Building project..."
     make clean
     make
@@ -33,18 +33,18 @@ fi
 echo "Compiling test program..."
 gcc -o "$TEST_DIR/test_alignment" "$TEST_DIR/test_alignment.c"
 
-# Test 1: Run without hugifyr (should fail alignment check)
+# Test 1: Run without hugifier (should fail alignment check)
 echo
-echo "Test 1: Running without hugifyr (expecting non-aligned)..."
+echo "Test 1: Running without hugifier (expecting non-aligned)..."
 if "$TEST_DIR/test_alignment"; then
-    echo "WARNING: Test program is already 2MB aligned without hugifyr"
+    echo "WARNING: Test program is already 2MB aligned without hugifier"
 else
     echo "Good: Original binary is not 2MB aligned (as expected)"
 fi
 
-# Test 2: Process with hugifyr and run with tdispatch
+# Test 2: Process with hugifier and run with tdispatch
 echo
-echo "Test 2: Processing with hugifyr and running with tdispatch..."
+echo "Test 2: Processing with hugifier and running with tdispatch..."
 
 # Evict the original file from cache before processing
 if command -v vmtouch &> /dev/null; then
@@ -52,7 +52,7 @@ if command -v vmtouch &> /dev/null; then
     vmtouch -e "$TEST_DIR/test_alignment"
 fi
 
-bin/hugifyr "$TEST_DIR/test_alignment" "$TEST_DIR/test_alignment_huge"
+bin/hugifier "$TEST_DIR/test_alignment" "$TEST_DIR/test_alignment_huge"
 
 # Evict the generated file from cache using vmtouch
 echo "Evicting generated file from cache..."
@@ -66,7 +66,7 @@ fi
 echo "Running with tdispatch (with verbose mode enabled)..."
 echo "────────────────────────────────────────────────────────────────"
 # Enable verbose mode for detailed eviction debugging
-output=$(HUGIFYR_VERBOSE=1 bin/tdispatch "$TEST_DIR/test_alignment_huge" 2>&1) || true
+output=$(HUGIFIER_VERBOSE=1 bin/tdispatch "$TEST_DIR/test_alignment_huge" 2>&1) || true
 
 # Extract and highlight important information
 echo -e "\n=== TDISPATCH DEBUG OUTPUT ==="
@@ -178,7 +178,7 @@ echo ""
 echo "Note: If PMD mappings are successful, the file is already using huge pages,"
 echo "      making THP eligibility status less relevant"
 echo ""
-echo "Verbose mode was enabled via HUGIFYR_VERBOSE=1 environment variable"
+echo "Verbose mode was enabled via HUGIFIER_VERBOSE=1 environment variable"
 echo "to show detailed cache eviction status"
 
 # Cleanup
