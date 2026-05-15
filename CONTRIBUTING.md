@@ -1,4 +1,4 @@
-# Contributing to hugifyr
+# Contributing to hugifier
 
 Thanks for your interest. The workflow is intentionally lightweight.
 
@@ -12,8 +12,8 @@ Thanks for your interest. The workflow is intentionally lightweight.
 ## Setting up
 
 ```bash
-git clone https://github.com/anadav/hugifyr
-cd hugifyr
+git clone https://github.com/anadav/hugifier
+cd hugifier
 ./autogen.sh   # regenerates configure via autoreconf
 ./configure
 make

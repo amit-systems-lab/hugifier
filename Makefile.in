@@ -14,8 +14,8 @@ $(shell mkdir -p $(BIN_DIR))
 LIBPATHS_HEADER = $(SRC_DIR)/libpaths.h
 
 # makehugelib target
-MAKEHUGELIB_SRC = $(SRC_DIR)/hugifyr.c
-MAKEHUGELIB_TARGET = $(BIN_DIR)/hugifyr
+MAKEHUGELIB_SRC = $(SRC_DIR)/hugifier.c
+MAKEHUGELIB_TARGET = $(BIN_DIR)/hugifier
 MAKEHUGELIB_CFLAGS = $(CFLAGS) @LIBDWARF_CFLAGS@
 MAKEHUGELIB_LDFLAGS = $(LDFLAGS)
 

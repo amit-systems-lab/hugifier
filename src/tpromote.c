@@ -15,7 +15,7 @@
 /* Global verbose flag - cached after first check */
 static int verbose_mode = -1;  // -1 = uninitialized, 0 = off, 1 = on
 
-/* Check if verbose mode is enabled via HUGIFYR_VERBOSE environment variable */
+/* Check if verbose mode is enabled via HUGIFIER_VERBOSE environment variable */
 static bool is_verbose(void) {
     if (verbose_mode != -1) {
         return verbose_mode;
@@ -35,7 +35,7 @@ static bool is_verbose(void) {
     int total = 0;
     int bytes_read;
     bool found = false;
-    const char *search_key = "HUGIFYR_VERBOSE=";
+    const char *search_key = "HUGIFIER_VERBOSE=";
     int key_len = kstrlen(search_key);
 
     while (total < (int)sizeof(buffer) - 1 &&

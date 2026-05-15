@@ -92,8 +92,8 @@ TDISPATCH_PATH="./bin/tdispatch"
 if [ -f "$TDISPATCH_PATH" ] && [ -x "$TDISPATCH_PATH" ]; then
     # Run with tdispatch which will analyze dependencies and ensure all get huge pages
     echo "Running with tdispatch and huge page support..."
-    echo "Command: HUGIFYR_VERBOSE=1 LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR $TDISPATCH_PATH $EXECUTABLE $@"
-    HUGIFYR_VERBOSE=1 LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR "$TDISPATCH_PATH" "$EXECUTABLE" "$@"
+    echo "Command: HUGIFIER_VERBOSE=1 LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR $TDISPATCH_PATH $EXECUTABLE $@"
+    HUGIFIER_VERBOSE=1 LD_AUDIT=$LD_AUDIT_PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH_DIR "$TDISPATCH_PATH" "$EXECUTABLE" "$@"
 else
     # Fallback to direct execution
     echo "Running with huge page support..."

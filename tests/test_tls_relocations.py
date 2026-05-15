@@ -43,7 +43,7 @@ def main():
     print("Testing TLS relocation preservation...")
     
     # Build the binaries first
-    print("Building hugifyr...")
+    print("Building hugifier...")
     run_command(['make', '-C', '..'])
     
     # Compile library
@@ -71,12 +71,12 @@ def main():
             if 'exported_tls' in line and 'TLS' in line:
                 print(f"    {line.strip()}")
     
-    # Run hugifyr on both library and executable
-    print("\nRunning hugifyr on library...")
-    run_command(['../bin/hugifyr', 'libtls_relocs.so', 'libtls_relocs_huge.so'])
+    # Run hugifier on both library and executable
+    print("\nRunning hugifier on library...")
+    run_command(['../bin/hugifier', 'libtls_relocs.so', 'libtls_relocs_huge.so'])
     
-    print("Running hugifyr on executable...")
-    run_command(['../bin/hugifyr', 'test_tls_relocs.exe', 'test_tls_relocs_huge.exe'])
+    print("Running hugifier on executable...")
+    run_command(['../bin/hugifier', 'test_tls_relocs.exe', 'test_tls_relocs_huge.exe'])
     
     # Get modified TLS relocations
     print("\nModified TLS relocations:")

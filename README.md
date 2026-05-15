@@ -1,6 +1,6 @@
-# ELF Hugepage Aligner (hugifyr)
+# ELF Hugepage Aligner (hugifier)
 
-[![Test](https://github.com/anadav/hugifyr/actions/workflows/test.yml/badge.svg)](https://github.com/anadav/hugifyr/actions/workflows/test.yml)
+[![Test](https://github.com/anadav/hugifier/actions/workflows/test.yml/badge.svg)](https://github.com/anadav/hugifier/actions/workflows/test.yml)
 
 This tool is designed to modify ELF (Executable and Linkable Format) files to align executable segments with huge pages. It's particularly useful for optimizing the memory layout of large executables or shared libraries.
 
@@ -57,7 +57,7 @@ make
 
 This produces the following artifacts in `bin/`:
 
-- `hugifyr` — the ELF alignment tool
+- `hugifier` — the ELF alignment tool
 - `tpromote.so` — `LD_AUDIT` library that promotes loaded libraries to huge pages at runtime
 - `tdispatch` — wrapper executable that walks the dependency tree and prefetches the binary and its libraries into memory before launching it
 
@@ -68,7 +68,7 @@ The `hugifylibs.py` helper script lives at the repository root and is invoked di
 ### Basic Usage
 
 ```
-hugifyr [options] <input-elf> <output-elf>
+hugifier [options] <input-elf> <output-elf>
 ```
 
 #### Options:
@@ -81,14 +81,14 @@ hugifyr [options] <input-elf> <output-elf>
 #### Example:
 
 ```bash
-bin/hugifyr -d input.so output.so
+bin/hugifier -d input.so output.so
 ```
 
 This command will process `input.so`, align its executable segments to huge pages, and save the result as `output.so`, with debug output enabled.
 
 ### Using hugifylibs.py
 
-The `hugifylibs.py` script is provided to ease the use of `hugifyr` with libraries and debug symbols. It can process multiple libraries at once and handle debug symbols separately.
+The `hugifylibs.py` script is provided to ease the use of `hugifier` with libraries and debug symbols. It can process multiple libraries at once and handle debug symbols separately.
 
 ```bash
 python3 hugifylibs.py [options] <library1> [<library2> ...]
@@ -102,7 +102,7 @@ python3 hugifylibs.py --help
 
 ### Using simple_align.py (Alternative Tool)
 
-The `simple_align.py` script is a lightweight alternative to `hugifyr` that provides basic alignment functionality. Unlike `hugifyr`, this tool:
+The `simple_align.py` script is a lightweight alternative to `hugifier` that provides basic alignment functionality. Unlike `hugifier`, this tool:
 
 - Only modifies the alignment of ELF segments
 - Does not add padding to achieve huge page alignment
@@ -114,7 +114,7 @@ This can be useful when you need minimal modifications to ELF files or when padd
 python3 src/simple_align.py <input-elf> <output-elf>
 ```
 
-**Note**: For full huge page optimization with proper padding and comprehensive ELF adjustments, use `hugifyr` instead.
+**Note**: For full huge page optimization with proper padding and comprehensive ELF adjustments, use `hugifier` instead.
 
 ### Utilizing Huge Pages
 
@@ -126,7 +126,7 @@ To actually benefit from the huge page alignment, you need to use the provided b
 
 The script verifies your THP settings, then runs the target with `LD_AUDIT=./bin/tpromote.so` and `LD_LIBRARY_PATH` pointing at the aligned-libraries directory (`./output` by default). If `bin/tdispatch` is also built, the script wraps the target with it for fuller dependency coverage.
 
-Set `HUGIFYR_VERBOSE=1` for diagnostic output from `tpromote.so` and `tdispatch`.
+Set `HUGIFIER_VERBOSE=1` for diagnostic output from `tpromote.so` and `tdispatch`.
 
 Alternatively, you can set the environment manually:
 
@@ -160,7 +160,7 @@ If you're using one of these file systems, you're more likely to see performance
 
 ### Transparent HugePages Configuration
 
-Before using hugifyr, you need to ensure your system's Transparent HugePages (THP) settings are properly configured. Two key settings must be verified:
+Before using hugifier, you need to ensure your system's Transparent HugePages (THP) settings are properly configured. Two key settings must be verified:
 
 1. Enable Transparent HugePages:
 ```bash
@@ -222,9 +222,9 @@ Note: While 'always' mode can potentially provide better performance, 'madvise' 
 
 ### Debug Information Handling
 
-The DWARF debug information handling in hugifyr is experimental. Bug reports are welcome! By default, hugifyr will attempt to update DWARF debug information. You can disable this with the `-n` option if you encounter issues.
+The DWARF debug information handling in hugifier is experimental. Bug reports are welcome! By default, hugifier will attempt to update DWARF debug information. You can disable this with the `-n` option if you encounter issues.
 
-If your system separates debug symbols into separate packages (common in many distributions), you'll need to merge the debug information before processing with hugifyr. Here's how:
+If your system separates debug symbols into separate packages (common in many distributions), you'll need to merge the debug information before processing with hugifier. Here's how:
 
 1. Install the required tools:
    ```bash
@@ -244,9 +244,9 @@ If your system separates debug symbols into separate packages (common in many di
    eu-unstrip -o mylib.so.merged mylib.so /usr/lib/debug/.build-id/xx/yyyyyyyy.debug
    ```
 
-3. Then process the merged file with hugifyr:
+3. Then process the merged file with hugifier:
    ```bash
-   hugifyr mylib.so.merged mylib.so.hugepage
+   hugifier mylib.so.merged mylib.so.hugepage
    ```
 
 The build ID of the processed file is automatically updated to maintain compatibility with debug tools and the debug information files.

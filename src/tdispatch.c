@@ -408,7 +408,7 @@ static void _start_main(int argc, char **argv, char **envp) {
     pid = kgetpid();
     
     // Check for verbose mode from environment
-    char *verbose_env = get_env_var(envp, "HUGIFYR_VERBOSE");
+    char *verbose_env = get_env_var(envp, "HUGIFIER_VERBOSE");
     if (verbose_env && (verbose_env[0] == '1' || verbose_env[0] == 't' || verbose_env[0] == 'T')) {
         g_verbose = 1;  // Set global verbose flag in common.c
     }
@@ -475,7 +475,7 @@ static void _start_main(int argc, char **argv, char **envp) {
         // In non-verbose mode, still warn about missing dependencies
         print("[WARNING] Missing ");
         print_num(missing_deps);
-        print(" dependencies. Use HUGIFYR_VERBOSE=1 for details.\n");
+        print(" dependencies. Use HUGIFIER_VERBOSE=1 for details.\n");
     }
     
     // Dispatcher actions
