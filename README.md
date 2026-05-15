@@ -1,5 +1,7 @@
 # ELF Hugepage Aligner (hugifyr)
 
+[![Test](https://github.com/anadav/hugifyr/actions/workflows/test.yml/badge.svg)](https://github.com/anadav/hugifyr/actions/workflows/test.yml)
+
 This tool is designed to modify ELF (Executable and Linkable Format) files to align executable segments with huge pages. It's particularly useful for optimizing the memory layout of large executables or shared libraries.
 
 ## Features
