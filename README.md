@@ -48,6 +48,7 @@ Make sure these are installed on your system before compiling the tool.
 To build the project, use the following commands:
 
 ```bash
+./autogen.sh   # only on a fresh clone; regenerates configure via autoreconf
 ./configure
 make
 ```

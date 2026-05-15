@@ -1,3 +1,6 @@
+# Test/scratch data extracted from third-party packages
+/tmp/
+
 # Compiled binaries and object files
 myprogram
 *.o
@@ -16,6 +19,7 @@ myprogram
 /bin/
 
 # Autotools generated files
+/configure
 /config.h
 /src/config.h
 /src/libpaths.h
@@ -45,4 +49,6 @@ Thumbs.db
 __pycache__/
 *.pyc
 *.pyo
-*.sh~
+
+# Editor / autotools backup files
+*~

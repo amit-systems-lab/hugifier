@@ -1,4 +1,4 @@
-AC_INIT([myproject], [1.0], [bug-report@example.com])
+AC_INIT([hugifyr], [1.0], [])
 AC_CONFIG_SRCDIR([src/hugifyr.c])
 AC_CONFIG_HEADERS([config.h])
 
